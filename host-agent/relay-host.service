@@ -1,0 +1,22 @@
+# relay-host systemd --user unit. Install to
+# ~/.config/systemd/user/relay-host.service, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now relay-host
+#   loginctl enable-linger   # keep it running when you log out
+#
+# Run as the USER, not a system service: harnesses need the user's
+# environment and credentials (spec §2).
+
+[Unit]
+Description=Relay control plane host agent (visibility only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/relay-host -config %h/.config/relay-host/host-agent.json
+Environment=RELAY_HOST_SECRET_FILE=%h/.config/relay-host/secret
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target

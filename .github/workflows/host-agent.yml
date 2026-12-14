@@ -1,0 +1,33 @@
+name: host-agent
+
+on:
+  push:
+    branches: [main]
+    paths: ["host-agent/**", ".github/workflows/host-agent.yml"]
+  pull_request:
+    paths: ["host-agent/**", ".github/workflows/host-agent.yml"]
+
+defaults:
+  run:
+    working-directory: host-agent
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build -o relay-host .
+
+  # End-to-end against the real hub lands here once PR #5 (hub v0)
+  # merges: start the relay from the repo root, create a host invite,
+  # run the built binary with -once, and assert `relay hosts` shows the
+  # host and its agents.
