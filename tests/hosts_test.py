@@ -74,6 +74,25 @@ async def main():
     check("unknown protocol version refused", code == 400 and "version" in r["error"],
           (code, r))
 
+    # --- refused host calls land in the audit log
+    refused = {(e["actor"], e["action"], e["target"]) for e in hosts.list_audit(1000)
+               if e["result"] == "refused" and RUN in (e["actor"] + e["target"])}
+    check("refusal audited: agent invite posing as a host",
+          (AGENT, "host_register", AGENT) in refused, refused)
+    check("refusal audited: host reporting under another name",
+          (H1, "host_register", H2) in refused, refused)
+    check("refusal audited: unsupported version", (H1, "host_register", H1) in refused, refused)
+
+    def gate_refusals():
+        return sum(1 for e in hosts.list_audit(1000) if e["result"] == "refused"
+                   and e["actor"] == "unverified" and e["action"] == "host_heartbeat")
+    before = gate_refusals()
+    code, _ = http("/a/bogus-secret-for-test-" + RUN + "/api/host_heartbeat", {"agents": []})
+    check("refusal audited: unknown invite at the door",
+          code == 401 and gate_refusals() == before + 1, (code, gate_refusals(), before))
+    code, _ = http("/a/bogus-secret-for-test-" + RUN + "/api/list_agents", {})
+    check("non-host refusals don't flood the audit log", gate_refusals() == before + 1)
+
     # --- register + heartbeat over REST
     code, r = http(f"/a/{t1}/api/host_register", {"platform": "windows", "agent_version": "0.0.1"})
     check("host registers with its invite",
@@ -110,6 +129,12 @@ async def main():
           [a["agent"] for a in host(H1)["agents"]] == ["claude-code"], host(H1))
 
     # --- the same over MCP
+    async with Client(f"{BASE}/a/{ta}/mcp") as c:
+        r = data(await c.call_tool("host_heartbeat", {"agents": []}))
+        check("MCP: agent invite can't heartbeat as a host", "error" in r, r)
+    check("refusal audited over MCP too",
+          any(e["actor"] == AGENT and e["action"] == "host_heartbeat" and e["result"] == "refused"
+              for e in hosts.list_audit(1000)))
     async with Client(f"{BASE}/a/{t2}/mcp") as c:
         r = data(await c.call_tool("host_register", {"platform": "linux"}))
         check("MCP host_register with invite", r.get("registered") == H2, r)
@@ -144,15 +169,17 @@ async def main():
           actions)
     check("audit entries carry a tier", all(e["tier"] in hosts.TIERS for e in audit), audit)
 
-    # --- clean up
+    # --- forgetting a host cuts it off (and cleans up)
     for name in (H1, H2):
-        hosts.forget_host(name)
-        hosts.unmark_host_invite(name)
-        core.revoke_invite(name)
-    core.revoke_invite(AGENT)
+        check(f"forget-host works ({name[:6]})", hosts.forget_host(name))
     check("forgotten hosts leave the status view", not host(H1) and not host(H2))
-    code, _ = http(f"/a/{t1}/api/host_heartbeat", {"agents": []})
-    check("revoked host invite: refused", code == 401, code)
+    check("forgotten hosts lose their host invite",
+          not hosts.is_host_invite(H1) and not hosts.is_host_invite(H2))
+    code, _ = http(f"/a/{t1}/api/host_register", {})
+    check("forgotten host can't re-register with its old secret", code == 401, code)
+    check("forgetting is audited",
+          any(e["action"] == "forget_host" and e["target"] == H1 for e in hosts.list_audit(1000)))
+    core.revoke_invite(AGENT)
 
     print("\nALL PASSED" if not check.failed else "\nSOME CHECKS FAILED")
     sys.exit(1 if check.failed else 0)

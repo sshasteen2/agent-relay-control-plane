@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 
-from .core import NAME_RE, RelayError, _db, _rows, now
+from .core import NAME_RE, RelayError, _db, _rows, now, revoke_invite
 
 PROTOCOL_VERSION = 0  # provisional; the spec will define the real envelope
 HEARTBEAT_EVERY = int(os.environ.get("RELAY_HEARTBEAT_SECONDS", "30"))
@@ -69,6 +69,13 @@ def audit(con, actor: str, action: str, tier: str = "view", target: str = "",
         raise RelayError(f"tier must be one of {TIERS}")
     con.execute("INSERT INTO audit_log (at, actor, action, tier, target, result, detail) "
                 "VALUES (?,?,?,?,?,?,?)", (now(), actor, action, tier, target, result, detail))
+
+
+def audit_refusal(actor: str | None, action: str, target: str, reason: str) -> None:
+    """Record a refused host call. Unauthorized attempts are what the log is for."""
+    with _con() as con:
+        audit(con, actor or "unverified", action, target=target or "",
+              result="refused", detail=reason[:300])
 
 
 def list_audit(limit: int = 50) -> list[dict]:
@@ -215,13 +222,20 @@ def list_hosts() -> list[dict]:
 
 
 def forget_host(host: str) -> bool:
-    """Human only: remove a host and its agents from the status view."""
+    """Human only: remove a host from the status view and cut it off. Its host
+    invite is revoked, so it can't re-register; to bring the machine back, create
+    a new one (relay invite <host> --host). The audit log keeps its history."""
     with _con() as con:
         gone = con.execute("DELETE FROM hosts WHERE name=?", (host,)).rowcount > 0
         con.execute("DELETE FROM host_agents WHERE host=?", (host,))
-        if gone:
-            audit(con, "human", "forget_host", target=host)
-    return gone
+        was_host = con.execute("DELETE FROM host_invites WHERE name=?",
+                               (host,)).rowcount > 0
+        if gone or was_host:
+            audit(con, "human", "forget_host", target=host,
+                  detail="host invite revoked" if was_host else "")
+    if was_host:
+        revoke_invite(host)
+    return gone or was_host
 
 
 def run_watchdog(stop_event, every: float = 15.0) -> None:

@@ -70,6 +70,15 @@ Agent states: `working`, `standby`, `blocked`, `idle`, `done`, `dropped`, `unkno
 - **Audit log:** registrations, host invites, hosts marked down, and forgotten
   hosts, each with an actor, target and tier. `relay audit` shows it. Every
   control verb will be logged here too.
+- **Refused host calls are audited** with `result: refused` and the reason:
+  an agent invite posing as a host, a host reporting under another name, an
+  unsupported version, or an unknown or missing invite on a `host_*` call
+  (actor `unverified`). Refusals of other paths aren't logged, so internet
+  noise doesn't flood the log.
+- **Forgetting a host cuts it off:** `relay forget-host <host>` removes it from
+  the status view and revokes its host invite, so it can't re-register with its
+  old secret. To bring the machine back, create a new invite with
+  `relay invite <host> --host`. The audit log keeps its history.
 
 ## Settings
 

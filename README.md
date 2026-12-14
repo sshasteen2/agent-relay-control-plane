@@ -181,7 +181,7 @@ shortcut (`.\relay` on Windows, `./relay.sh` on macOS/Linux; both are short for
 | `hosts` | Every machine: UP or DOWN, when it was last heard from, and its agents |
 | `tail --thread alerts` | Alerts: machines that went quiet, agents that dropped off or are blocked |
 | `audit [-n N]` | Recent control-plane actions |
-| `forget-host <host>` | Remove a machine from the status view |
+| `forget-host <host>` | Remove a machine from the status view and revoke its host invite |
 
 ## Connecting agents
 

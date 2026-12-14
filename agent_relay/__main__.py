@@ -16,7 +16,7 @@
   python -m agent_relay claims [--release RESOURCE]   see or force-release claims
   python -m agent_relay hosts                         machines, whether they're up, their agents
   python -m agent_relay audit [-n N]                  recent control-plane actions
-  python -m agent_relay forget-host <host>            remove a host from the status view
+  python -m agent_relay forget-host <host>            remove a host and revoke its host invite
 """
 import argparse
 import os
@@ -190,7 +190,9 @@ def main() -> None:
             print(f"[{e['at']}] {e['actor']} {e['action']} ({e['tier']}) "
                   f"{e['target']} {e['result']} {e['detail']}".rstrip())
     elif a.cmd == "forget-host":
-        print(f"Forgot {a.host}." if hosts.forget_host(a.host) else f"No host named {a.host}.")
+        print(f"Forgot {a.host} and revoked its host invite. To bring it back: "
+              f"relay invite {a.host} --host" if hosts.forget_host(a.host)
+              else f"No host named {a.host}.")
 
 
 if __name__ == "__main__":
