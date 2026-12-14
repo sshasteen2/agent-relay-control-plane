@@ -44,10 +44,30 @@ and the spec is what lets either side change without breaking the other.
 | Fetch commands | host → hub | `GET /hosts/{host_id}/commands?wait=N` |
 | Ack command result | host → hub | `POST /hosts/{host_id}/commands/{id}/result` |
 
-`register` returns the host's id and its configured authority tier
-ceiling. `status` doubles as the heartbeat; a host that stops reporting
-goes stale on the hub's side (her drop-off alerts), and its open claims
-on commands stay queued until it returns.
+`register` returns the host's id, its configured authority tier ceiling,
+and the envelope versions the hub speaks:
+
+```json
+// request
+{ "v": 1, "name": "desktop", "os": "linux", "host_agent": "0.1.0",
+  "actions": ["status.get", "agent.wake", "agent.prompt",
+              "agent.interrupt", "agent.start", "agent.stop"] }
+// response
+{ "v": 1, "host_id": "host_01HXYZ...", "tier_ceiling": 3, "versions": [1] }
+```
+
+Registration is idempotent:
+the invite identity maps to a stable `host_id`, so reconnects and full
+reboots resume the same identity and the same queued commands — nothing
+comes back as a new host. How long the hub keeps undelivered commands
+(a TTL is fine) is hub policy; the requirement is only that commands are
+never lost silently.
+
+`status` doubles as the heartbeat; a host that stops reporting goes
+stale on the hub's side (drop-off alerts), and its queued commands stay
+queued until it returns. The long poll is capped by hub configuration
+(recommended maximum 240s); on timeout the endpoint returns an empty
+list and the host agent simply loops.
 
 ## 4. Status report
 
@@ -94,6 +114,10 @@ seam between the two halves of the project.
 - Agents that connect to the hub directly (cloud apps like Grok Bot)
   never appear in a status report; the hub marks their entries
   `source: "direct"` and keeps them in the same unified view.
+- All timestamps are UTC ISO-8601. The hub orders by its own receive
+  time, never by host clocks — they skew and lie.
+- Optional per-agent capability fields appear when known:
+  `accepts_mid_turn_input` (bool), per `docs/harness-capabilities.md`.
 
 ## 5. Commands
 
@@ -117,13 +141,30 @@ control later):
 | Tier | Actions | Notes |
 |---|---|---|
 | 1 — view | `status.get` | safe everywhere |
-| 2 — interact | `agent.wake`, `agent.prompt` | prompt is state-gated; outcome can be "unknown" |
-| 3 — lifecycle | `agent.start`, `agent.stop` | changes what runs on a machine |
+| 2 — interact | `agent.wake`, `agent.prompt`, `agent.interrupt` | prompt is state-gated; outcome can be "unknown"; interrupt ends the current turn only |
+| 3 — lifecycle | `agent.start`, `agent.stop` | changes what runs on a machine; `stop` ends the process |
 | 4 — human only | `agent.answer` | see §6; never executed autonomously |
+
+**Action arguments** — anything not listed here is rejected:
+
+| Action | `args` |
+|---|---|
+| `status.get` | `{}` |
+| `agent.wake` | `{agent}` |
+| `agent.prompt` | `{agent, text, timeout_s?}` |
+| `agent.interrupt` | `{agent}` |
+| `agent.start` | `{agent, harness, mode: resident\|oneshot, cwd?, args?}` |
+| `agent.stop` | `{agent}` |
+| `agent.answer` | `{escalation_id, option?, text?}` |
 
 Unknown actions get a structured rejection, never a guess. The host
 agent reports its supported actions at `register` so the hub can decline
 early.
+
+Commands targeting the same agent execute in issue order; different
+agents on one host may run in parallel. `agent.prompt` carries text
+only — large payloads belong in files the agent can read, referenced
+by path, not inlined into the command.
 
 ## 6. Escalation and answers
 
@@ -148,8 +189,12 @@ When an actuator reports `blocked`, the host agent escalates:
 - The `answer` command (`agent.answer` with `escalation_id` + `option`
   or free text) is tier 4: issued by a human client, delivered through
   the state-gated actuator, audited with the responder's identity.
-- Escalations expire: an unanswered escalation is retracted cleanly
-  (the host agent tells the agent nothing; the card just goes stale).
+- Escalations leave the hub's alert surface after a TTL, but an
+  `agent.answer` for that escalation stays valid while the underlying
+  dialog persists: the actuator re-checks state at delivery and fails
+  with `stale_escalation` only once the agent is no longer blocked.
+  The host agent never declines on a timer — only a human closes a
+  question.
 
 ## 7. Outcomes, idempotency, retries
 
@@ -169,7 +214,9 @@ When an actuator reports `blocked`, the host agent escalates:
   speaking the old version until upgraded.
 - Every error is structured: `{"error": {"code": "...", "message": "..."}}`.
   Codes are few and stable: `unauthorized`, `unknown_host`,
-  `unsupported_action`, `bad_request`, `stale_escalation`.
+  `unsupported_action`, `bad_request`, `stale_escalation`,
+  `rate_limited`. The hub may throttle any identity; limits themselves
+  are hub policy, but the code is reserved now.
 
 ## 9. Audit
 
