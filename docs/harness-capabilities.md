@@ -25,6 +25,17 @@ its two actuation paths are structured by construction:
 - **headless driver:** one-shot runs (`claude -p`, `codex exec`,
   `opencode run`) give structured stdout with no TUI at all.
 
+**Invariant: the host agent never attaches to an interactive TUI.**
+"Connecting to a harness directly" means using its programmatic
+interface, not inhabiting its terminal UI — that is the difference
+between us and HerdrDroid, which parses screens only because SSH+herdr
+hands it nothing but the terminal. Verified on-machine: `codex exec`
+runs non-interactively with `resume`/`fork`/`review`. Documented:
+`claude -p --output-format stream-json` (with `--resume`,
+`--permission-prompt-tool`), `opencode run`. Even approvals exist as
+structured surfaces there: Claude Code routes permission requests
+through an MCP tool, which is our escalation card as an RPC.
+
 What we harvest from HerdrDroid: the per-harness facts below — storage
 locations, turn semantics, dialog behavior — which feed our status
 schema, escalation cards, and stop semantics. What we leave behind:
@@ -77,6 +88,28 @@ Card-kind counts (HerdrDroid's tested library): Claude 15, Codex 10,
 Grok 9, Copilot 6, OpenCode 5, Hermes 7, Muse 4, Kiro/Vibe 3 each,
 Antigravity/pi/OMP 2 each — 84 dialog kinds total, each with option
 counts, answer keys, and standing-permission flags.
+
+### 3b. Headless surfaces (direct mode)
+
+Direct connection uses the harness's non-interactive interface. Known
+state, per harness — `verified` means confirmed on a machine here,
+`documented` means upstream docs, `to verify` means assume nothing yet:
+
+| Harness | Headless surface | Structured events | Status |
+|---|---|---|---|
+| Codex | `codex exec` (+ `resume`, `fork`, `review`) | config.toml, stream output | verified |
+| Claude Code | `claude -p --output-format stream-json`, `--resume`, `--permission-prompt-tool` | stream-json, hooks | documented |
+| OpenCode | `opencode run` | — | documented |
+| Grok / Copilot / Kiro / Vibe / pi / OMP / Muse / Antigravity | to verify | — | to verify |
+
+The residue: a harness with **no** headless surface and no MCP support,
+on a host with no herdr, is **out of scope** for the host agent — it
+shows as `state: unknown` with `driver: external`, visible but not
+driven (or driven only under herdr, which does the parsing). Admitting
+a TUI-only harness to direct mode would import HerdrDroid's entire
+per-version parsing tax; if that decision is ever made, its screen
+library (`app/src/test/resources/screens/<agent>/`) is the fixture
+corpus to start from.
 
 ## 4. Protocol implications
 
