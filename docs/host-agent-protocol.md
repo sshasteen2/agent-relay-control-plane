@@ -25,11 +25,15 @@ and the spec is what lets either side change without breaking the other.
 
 ## 2. Transport and identity
 
-- Host agents talk plain REST to the hub (the existing `/api` surface
-  grows host endpoints; agents' MCP tools are unchanged in v0).
+- Host agents talk to the hub over the relay's existing tool surface —
+  MCP at `/a/<secret>/mcp` or REST at `/a/<secret>/api/<call>`; agents'
+  own MCP tools are unchanged in v0.
 - Each host agent has its own invite identity (existing invite
-  mechanics). Authentication is `Authorization: Bearer <secret>` —
-  secrets in URL paths are avoided because they leak into logs.
+  mechanics; the hub marks which invites are host invites). Calls carry
+  the invite secret either as `Authorization: Bearer <secret>`
+  (preferred for the host agent binary) or in the relay's existing URL
+  form `/a/<secret>/...` (fine for manual testing; secrets in URLs leak
+  into logs).
 - Remote hosts require the hub in public (invite-only) mode. Local-mode
   hubs stay loopback-only.
 - The host agent runs as the user (systemd --user on Linux, logon task
@@ -37,23 +41,31 @@ and the spec is what lets either side change without breaking the other.
 
 ## 3. Host lifecycle
 
-| Step | Direction | Endpoint (proposed) |
+| Step | Direction | Call (proposed) |
 |---|---|---|
-| Register | host → hub | `POST /hosts/register` |
-| Heartbeat + status | host → hub | `POST /hosts/{host_id}/status` |
-| Fetch commands | host → hub | `GET /hosts/{host_id}/commands?wait=N` |
-| Ack command result | host → hub | `POST /hosts/{host_id}/commands/{id}/result` |
+| Register | host → hub | `host_register` |
+| Heartbeat + status | host → hub | `host_heartbeat` |
+| Fetch commands | host → hub | `host_fetch` (long poll, v1) |
+| Ack command result | host → hub | `host_result` (v1) |
+| Status view | any reader → hub | `list_hosts` |
 
-`register` returns the host's id, its configured authority tier ceiling,
-and the envelope versions the hub speaks:
+Calls are ordinary relay tools: reachable as MCP tools at
+`/a/<secret>/mcp` and as REST calls at `/a/<secret>/api/<call>` — the
+same dual surface agents already use, so the hub grows no new
+transport.
+
+**`host_register`** — once at startup, again after every restart:
 
 ```json
 // request
 { "v": 1, "name": "desktop", "os": "linux", "host_agent": "0.1.0",
+  "drivers": ["herdr", "headless"],
   "actions": ["status.get", "agent.wake", "agent.prompt",
               "agent.interrupt", "agent.start", "agent.stop"] }
-// response
-{ "v": 1, "host_id": "host_01HXYZ...", "tier_ceiling": 3, "versions": [1] }
+// reply (the hub sets the cadence)
+{ "v": 1, "registered": "desktop", "tier_ceiling": 3,
+  "heartbeat_every_seconds": 30, "stale_after_seconds": 90,
+  "versions": [1] }
 ```
 
 Registration is idempotent:
@@ -63,61 +75,44 @@ comes back as a new host. How long the hub keeps undelivered commands
 (a TTL is fine) is hub policy; the requirement is only that commands are
 never lost silently.
 
-`status` doubles as the heartbeat; a host that stops reporting goes
-stale on the hub's side (drop-off alerts), and its queued commands stay
-queued until it returns. The long poll is capped by hub configuration
-(recommended maximum 240s); on timeout the endpoint returns an empty
-list and the host agent simply loops.
+`host_heartbeat` doubles as the heartbeat; a host that stops reporting
+goes stale on the hub's side (drop-off alerts), and its queued commands
+stay queued until it returns. `host_fetch` long-polls with a cap set by
+hub configuration (recommended maximum 240s); on timeout it returns an
+empty list and the host agent simply loops.
 
-## 4. Status report
+## 4. Status report (heartbeat)
 
-One report covers the host and every agent it can see. This is the
-shape the hub's status view (and `list_agents`) is built from — the
-seam between the two halves of the project.
+Each `host_heartbeat` carries the full agent list; the list replaces
+the previous one, so an agent left out is no longer on the host. This
+is the shape the hub's status view is built from — the seam between the
+two halves of the project.
 
 ```json
 {
   "v": 1,
-  "host": {
-    "name": "desktop",
-    "os": "linux",
-    "host_agent": "0.1.0",
-    "drivers": ["herdr", "headless"]
-  },
-  "ts": "2026-12-14T18:40:00Z",
   "agents": [
-    {
-      "name": "reviewer",
-      "harness": "claude-code",
-      "driver": "herdr",
-      "state": "working",
-      "detail": "w1:p3",
-      "since": "2026-12-14T18:12:00Z"
-    },
-    {
-      "name": "scribe",
-      "harness": "hermes",
-      "driver": "headless",
-      "state": "standby",
-      "detail": "",
-      "since": "2026-12-14T17:55:00Z"
-    }
+    { "agent": "reviewer", "harness": "claude-code", "state": "working",
+      "detail": "w1:p3" },
+    { "agent": "scribe", "harness": "hermes", "state": "standby",
+      "detail": "" }
   ]
 }
 ```
 
-- `state` is one of `working`, `standby`, `idle`, `blocked`, `unknown`.
-  `blocked` means waiting on a human decision (see §6).
-- `driver` says who knows this agent: `herdr` (socket API), `headless`
-  (spawned by the host agent itself), or `external` (seen but not
-  managed).
-- Agents that connect to the hub directly (cloud apps like Grok Bot)
-  never appear in a status report; the hub marks their entries
-  `source: "direct"` and keeps them in the same unified view.
-- All timestamps are UTC ISO-8601. The hub orders by its own receive
-  time, never by host clocks — they skew and lie.
-- Optional per-agent capability fields appear when known:
+- `state` is one of `working`, `standby`, `blocked`, `idle`, `done`,
+  `dropped`, `unknown`. `blocked` means waiting on a human decision
+  (see §6); `done` means the agent exited cleanly; `dropped` means its
+  process is gone while the host is still up.
+- Optional fields when known: `detail` (free text, e.g. a pane id) and
   `accepts_mid_turn_input` (bool), per `docs/harness-capabilities.md`.
+- Hosts don't report `since`; the hub computes it per state transition
+  from its own receive time.
+- Agents that connect to the hub directly (cloud apps like Grok Bot)
+  never appear in a heartbeat; the hub marks their entries
+  `source: "direct"` and keeps them in the same unified view.
+- All timestamps the hub records are UTC ISO-8601. The hub orders by
+  its own receive time, never by host clocks — they skew and lie.
 
 ## 5. Commands
 
