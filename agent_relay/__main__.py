@@ -2,7 +2,8 @@
 
   python -m agent_relay serve [--public] [--host H] [--port P]   start the HTTP relay
   python -m agent_relay stdio                         stdio MCP (launched by a harness)
-  python -m agent_relay invite <agent> [--url URL]    create/replace an agent's secret URL
+  python -m agent_relay invite <agent> [--url URL] [--host]   create/replace a secret URL
+                                                      (--host: for a machine's host agent)
   python -m agent_relay revoke <agent>                cut off an agent's invite
   python -m agent_relay invites                       who has an invite
   python -m agent_relay threads                       list conversation threads
@@ -13,12 +14,15 @@
   python -m agent_relay digest [--since ISO] [--out FILE]  markdown digest
   python -m agent_relay proposals [--close ID]        brief change proposals
   python -m agent_relay claims [--release RESOURCE]   see or force-release claims
+  python -m agent_relay hosts                         machines, whether they're up, their agents
+  python -m agent_relay audit [-n N]                  recent control-plane actions
+  python -m agent_relay forget-host <host>            remove a host from the status view
 """
 import argparse
 import os
 import sys
 
-from . import core
+from . import core, hosts
 
 
 def _print_invite(agent: str, token: str, url: str) -> None:
@@ -45,6 +49,16 @@ the 'agent' argument.""")
               "real tunnel address.")
 
 
+def _ago(ts: str) -> str:
+    from datetime import datetime, timezone
+    secs = int((datetime.now(timezone.utc) - datetime.fromisoformat(ts)).total_seconds())
+    if secs < 90:
+        return f"{secs}s ago"
+    if secs < 5400:
+        return f"{secs // 60}m ago"
+    return f"{secs // 3600}h ago"
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="agent_relay")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -57,6 +71,8 @@ def main() -> None:
     s = sub.add_parser("invite")
     s.add_argument("agent")
     s.add_argument("--url", default=os.environ.get("RELAY_PUBLIC_URL", ""))
+    s.add_argument("--host", action="store_true",
+                   help="this invite is for a machine's host agent")
     s = sub.add_parser("revoke")
     s.add_argument("agent")
     sub.add_parser("invites")
@@ -81,6 +97,11 @@ def main() -> None:
     s.add_argument("--close", type=int)
     s = sub.add_parser("claims")
     s.add_argument("--release")
+    sub.add_parser("hosts")
+    s = sub.add_parser("audit")
+    s.add_argument("-n", type=int, default=30)
+    s = sub.add_parser("forget-host")
+    s.add_argument("host")
     a = p.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -91,8 +112,17 @@ def main() -> None:
         server.serve_http(a.host, a.port, a.public) if a.cmd == "serve" \
             else server.serve_stdio()
     elif a.cmd == "invite":
-        _print_invite(a.agent, core.create_invite(a.agent), a.url)
+        token = core.create_invite(a.agent)
+        if a.host:
+            hosts.mark_host_invite(a.agent)
+        else:
+            hosts.unmark_host_invite(a.agent)
+        _print_invite(a.agent, token, a.url)
+        if a.host:
+            print(f"\nThis is a host invite: '{a.agent}' can register as a machine "
+                  "(host_register / host_heartbeat).")
     elif a.cmd == "revoke":
+        hosts.unmark_host_invite(a.agent)
         print(f"Revoked {a.agent}'s invite." if core.revoke_invite(a.agent)
               else f"{a.agent} had no invite.")
     elif a.cmd == "invites":
@@ -142,6 +172,25 @@ def main() -> None:
             print(core.release(core.HUMAN, a.release, force=True))
         for c in core.list_claims():
             print(f"{c['resource']}: {c['agent']} since {c['claimed_at']} {c['note']}")
+    elif a.cmd == "hosts":
+        hosts.check_dropoffs()
+        rows = hosts.list_hosts()
+        if not rows:
+            print("No hosts yet. A host agent joins with its own invite "
+                  "(relay invite <host-name>).")
+        for h in rows:
+            mark = "UP  " if h["status"] == "up" else "DOWN"
+            print(f"{mark} {h['name']:<16} last heard {_ago(h['last_seen'])}  "
+                  f"{h['platform'] or ''} {h['agent_version'] or ''}".rstrip())
+            for ag in h["agents"]:
+                detail = f"  ({ag['detail']})" if ag["detail"] else ""
+                print(f"       {ag['agent']:<18} {ag['state']:<8} {ag['harness'] or ''}{detail}")
+    elif a.cmd == "audit":
+        for e in hosts.list_audit(a.n):
+            print(f"[{e['at']}] {e['actor']} {e['action']} ({e['tier']}) "
+                  f"{e['target']} {e['result']} {e['detail']}".rstrip())
+    elif a.cmd == "forget-host":
+        print(f"Forgot {a.host}." if hosts.forget_host(a.host) else f"No host named {a.host}.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,161 @@
+"""Check the control-plane hub side (v0): hosts, heartbeats, alerts, audit log.
+
+  RELAY_DB=<same db as the relay> python tests/hosts_test.py [http://127.0.0.1:8765]
+
+Works against a local or --public relay. Creates throwaway host invites in the
+relay's database and removes them at the end, so run it against a test relay.
+"""
+import asyncio
+import json
+import sys
+import urllib.error
+import urllib.request
+import uuid
+
+from mcp.client.client import Client
+
+sys.path.insert(0, ".")
+from agent_relay import core, hosts  # noqa: E402
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
+RUN = uuid.uuid4().hex[:6]
+H1, H2, AGENT = f"host-a-{RUN}", f"host-b-{RUN}", f"plain-agent-{RUN}"
+
+
+def http(path, body=None, headers=None, method=None):
+    data = json.dumps(body).encode() if body is not None else None
+    h = {"Content-Type": "application/json", **(headers or {})}
+    req = urllib.request.Request(BASE + path, data, h, method=method)
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+
+def data(result):
+    sc = getattr(result, "structured_content", None)
+    if sc:
+        return sc.get("result", sc) if isinstance(sc, dict) else sc
+    return json.loads(result.content[0].text)
+
+
+def check(label, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + label + (f"  -> {detail}" if not cond else ""))
+    if not cond:
+        check.failed = True
+check.failed = False
+
+
+def host(name):
+    return next((h for h in hosts.list_hosts() if h["name"] == name), None)
+
+
+def alerts_about(name):
+    return [m["body"] for m in core.read_thread(hosts.ALERT_THREAD, 500) if name in m["body"]]
+
+
+async def main():
+    t1 = core.create_invite(H1)
+    hosts.mark_host_invite(H1)
+    t2 = core.create_invite(H2)
+    hosts.mark_host_invite(H2)
+    ta = core.create_invite(AGENT)  # an ordinary agent invite
+
+    # --- who may act as a host
+    code, r = http("/api/host_register", {"host": H1})
+    check("no invite: can't register a host", code in (400, 401), (code, r))
+    code, r = http(f"/a/{ta}/api/host_register", {})
+    check("agent invite can't pose as a host", code == 400 and "host invite" in r["error"],
+          (code, r))
+    code, r = http(f"/a/{t1}/api/host_register", {"host": H2})
+    check("host can't register under another host's name", code == 400, (code, r))
+    code, r = http(f"/a/{t1}/api/host_register", {"v": 99})
+    check("unknown protocol version refused", code == 400 and "version" in r["error"],
+          (code, r))
+
+    # --- register + heartbeat over REST
+    code, r = http(f"/a/{t1}/api/host_register", {"platform": "windows", "agent_version": "0.0.1"})
+    check("host registers with its invite",
+          code == 200 and r["registered"] == H1 and r["heartbeat_every_seconds"] > 0, (code, r))
+    code, r = http(f"/a/{t1}/api/host_heartbeat", {"agents": [
+        {"agent": "claude-code", "harness": "claude-code", "state": "working"},
+        {"agent": "hermes", "harness": "hermes", "state": "standby"}]})
+    check("heartbeat accepted", code == 200 and r["ok"], (code, r))
+    h = host(H1)
+    states = {a["agent"]: a["state"] for a in h["agents"]} if h else {}
+    check("status view shows host up with its agents",
+          h and h["status"] == "up" and states == {"claude-code": "working", "hermes": "standby"},
+          h)
+    code, r = http(f"/a/{t1}/api/host_heartbeat", {"agents": [{"agent": "x", "state": "napping"}]})
+    check("unknown agent state refused", code == 400 and "state" in r["error"], (code, r))
+    code, r = http(f"/a/{t1}/api/host_heartbeat", {"agents": "nope"})
+    check("agents must be a list", code == 400, (code, r))
+
+    # --- alerts on agent changes
+    http(f"/a/{t1}/api/host_heartbeat", {"agents": [
+        {"agent": "claude-code", "harness": "claude-code", "state": "blocked",
+         "detail": "approval needed"},
+        {"agent": "hermes", "harness": "hermes", "state": "dropped"}]})
+    got = alerts_about(H1)
+    check("alert when an agent drops off", any("hermes" in a and "dropped" in a for a in got), got)
+    check("alert when an agent is blocked", any("claude-code" in a and "blocked" in a for a in got),
+          got)
+    http(f"/a/{t1}/api/host_heartbeat", {"agents": [
+        {"agent": "claude-code", "state": "blocked"}, {"agent": "hermes", "state": "dropped"}]})
+    check("no repeat alerts while the state stays the same", len(alerts_about(H1)) == len(got),
+          alerts_about(H1))
+    http(f"/a/{t1}/api/host_heartbeat", {"agents": [{"agent": "claude-code", "state": "working"}]})
+    check("heartbeat list replaces the old one",
+          [a["agent"] for a in host(H1)["agents"]] == ["claude-code"], host(H1))
+
+    # --- the same over MCP
+    async with Client(f"{BASE}/a/{t2}/mcp") as c:
+        r = data(await c.call_tool("host_register", {"platform": "linux"}))
+        check("MCP host_register with invite", r.get("registered") == H2, r)
+        r = data(await c.call_tool("host_heartbeat", {"agents": [
+            {"agent": "grok-build", "harness": "grok", "state": "idle"}]}))
+        check("MCP host_heartbeat", r.get("ok") is True, r)
+        listed = {h["name"] for h in data(await c.call_tool("list_hosts", {}))}
+        check("MCP list_hosts shows both hosts", {H1, H2} <= listed, listed)
+
+    # --- drop-off detection (the server's watchdog runs this every 15 s)
+    old = "2000-01-01T00:00:00+00:00"
+    with core._db() as con:
+        con.execute("UPDATE hosts SET last_seen=? WHERE name=?", (old, H2))
+    before = len(alerts_about(H2))
+    hosts.check_dropoffs()  # the server's own watchdog may get there first; either is fine
+    check("silent host marked down", host(H2)["status"] == "down", host(H2))
+    check("human alerted once about the silent host", len(alerts_about(H2)) == before + 1,
+          alerts_about(H2))
+    check("healthy host stays up", host(H1)["status"] == "up", host(H1))
+    hosts.check_dropoffs()
+    check("no repeat alert on the next check", len(alerts_about(H2)) == before + 1,
+          alerts_about(H2))
+    http(f"/a/{t2}/api/host_heartbeat", {"agents": []})
+    check("host comes back up on its next heartbeat", host(H2)["status"] == "up", host(H2))
+    check("human told it's back", any("back" in a for a in alerts_about(H2)), alerts_about(H2))
+
+    # --- audit log
+    audit = [e for e in hosts.list_audit(1000) if RUN in e["target"]]
+    actions = {(e["action"], e["target"]) for e in audit}
+    check("audit log records registrations and drop-offs",
+          {("host_register", H1), ("host_register", H2), ("host_marked_down", H2)} <= actions,
+          actions)
+    check("audit entries carry a tier", all(e["tier"] in hosts.TIERS for e in audit), audit)
+
+    # --- clean up
+    for name in (H1, H2):
+        hosts.forget_host(name)
+        hosts.unmark_host_invite(name)
+        core.revoke_invite(name)
+    core.revoke_invite(AGENT)
+    check("forgotten hosts leave the status view", not host(H1) and not host(H2))
+    code, _ = http(f"/a/{t1}/api/host_heartbeat", {"agents": []})
+    check("revoked host invite: refused", code == 401, code)
+
+    print("\nALL PASSED" if not check.failed else "\nSOME CHECKS FAILED")
+    sys.exit(1 if check.failed else 0)
+
+
+asyncio.run(main())

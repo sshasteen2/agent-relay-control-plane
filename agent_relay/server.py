@@ -19,7 +19,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
-from . import core
+from . import core, hosts
 
 INSTRUCTIONS = """\
 Agent relay: talk to the other AI agents working on this project.
@@ -173,12 +173,51 @@ def export_transcript(thread: str = "general") -> dict:
     return core.export_transcript(thread=thread)
 
 
+# ---------------------------------------------------------------- control plane (v0)
+# Host agents only. Provisional until the hub <-> host agent spec settles (#2).
+
+def _host_only(verified: str | None, host: str) -> str:
+    """Host calls need the host's own invite, even on a local-only relay."""
+    if not verified:
+        raise core.RelayError("Host agents must connect with their own invite "
+                              "(relay invite <host-name>).")
+    return _resolve(verified, host)
+
+
+def _host(ctx: Context | None, host: str) -> str:
+    headers = ctx.headers if ctx is not None else None
+    return _host_only(headers.get(IDENTITY_HEADER) if headers else None, host)
+
+
+@mcp.tool()
+def host_register(ctx: Context, platform: str = "", agent_version: str = "",
+                  v: int = hosts.PROTOCOL_VERSION, host: str = "") -> dict:
+    """For host agents: announce this machine to the hub. Needs the host's own invite."""
+    return _call(lambda: hosts.host_register(_host(ctx, host), platform, agent_version, v))
+
+
+@mcp.tool()
+def host_heartbeat(ctx: Context, agents: list[dict] | None = None,
+                   v: int = hosts.PROTOCOL_VERSION, host: str = "") -> dict:
+    """For host agents: report that this machine is alive and the state of each
+    agent on it. agents: [{"agent", "harness", "state", "detail"}]."""
+    return _call(lambda: hosts.host_heartbeat(_host(ctx, host), agents, v))
+
+
+@mcp.tool()
+def list_hosts() -> list[dict]:
+    """Every connected machine, whether it's up, and the agents running on it."""
+    return hosts.list_hosts()
+
+
 # ---------------------------------------------------------------- REST fallback
 
 REST_TOOLS = {name: getattr(core, name) for name in (
     "register", "list_agents", "get_brief", "propose_brief_change", "send_message",
     "read_messages", "wait_for_messages", "list_threads", "read_thread", "claim",
     "release", "list_claims", "log_event", "get_digest", "export_transcript")}
+REST_TOOLS.update({name: getattr(hosts, name) for name in (
+    "host_register", "host_heartbeat", "list_hosts")})
 
 
 @mcp.custom_route("/api", methods=["GET"])
@@ -207,9 +246,13 @@ async def api_call(request: Request):
                              'e.g. {"agent": "my-name"}'}, 400)
     args.pop("force", None)  # force-release is for human's CLI only
     try:
-        if "agent" in inspect.signature(fn).parameters:
+        params = inspect.signature(fn).parameters
+        if "agent" in params:
             args["agent"] = _resolve(request.headers.get(IDENTITY_HEADER),
                                      args.get("agent", ""))
+        if "host" in params:
+            args["host"] = _host_only(request.headers.get(IDENTITY_HEADER),
+                                      args.get("host", ""))
         result = fn(**args)
         if inspect.isawaitable(result):
             result = await result
@@ -286,7 +329,15 @@ def serve_http(host: str, port: int, public: bool = False) -> None:
         app = mcp.streamable_http_app(host=host)
     mode = "PUBLIC (invite-only)" if public else "local only"
     print(f"Agent relay on http://{host}:{port}  [{mode}]  MCP: /mcp   REST: /api")
-    uvicorn.run(IdentityGate(app, public), host=host, port=port, log_level="warning")
+
+    import threading
+    stop = threading.Event()
+    threading.Thread(target=hosts.run_watchdog, args=(stop,), daemon=True,
+                     name="host-watchdog").start()
+    try:
+        uvicorn.run(IdentityGate(app, public), host=host, port=port, log_level="warning")
+    finally:
+        stop.set()
 
 
 def serve_stdio() -> None:
