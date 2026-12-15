@@ -179,6 +179,20 @@ async def main():
     check("host comes back up on its next heartbeat", host(H2)["status"] == "up", host(H2))
     check("human told it's back", any("back" in a for a in alerts_about(H2)), alerts_about(H2))
 
+    # --- a host whose heartbeats are refused is told apart from a silent one
+    code, _ = http(f"/a/{t2}/api/host_heartbeat", {"agents": [
+        {"agent": "dup", "state": "idle"}, {"agent": "dup", "state": "idle"}]})
+    before = len(alerts_about(H2))
+    with core._db() as con:
+        con.execute("UPDATE hosts SET last_seen=? WHERE name=?", (old, H2))
+    hosts.check_dropoffs()  # the server's watchdog may get there first; either is fine
+    new = alerts_about(H2)[before:]
+    check("refused heartbeats: host still marked down", host(H2)["status"] == "down", host(H2))
+    check("refused heartbeats: alert says refused, with the reason",
+          code == 400 and len(new) == 1 and "refused" in new[0] and "twice" in new[0], new)
+    http(f"/a/{t2}/api/host_heartbeat", {"agents": []})
+    check("host back up once a heartbeat is accepted", host(H2)["status"] == "up", host(H2))
+
     # --- audit log
     audit = [e for e in hosts.list_audit(1000) if RUN in e["target"]]
     actions = {(e["action"], e["target"]) for e in audit}

@@ -207,10 +207,24 @@ def check_dropoffs() -> list[str]:
         for h in con.execute("SELECT name, last_seen FROM hosts WHERE status='up'").fetchall():
             if _parse(h["last_seen"]) < cutoff:
                 con.execute("UPDATE hosts SET status='down' WHERE name=?", (h["name"],))
-                audit(con, "hub", "host_marked_down", target=h["name"],
-                      detail=f"no heartbeat since {h['last_seen']}")
-                _alert(con, f"Host '{h['name']}' stopped sending heartbeats "
-                            f"(last seen {h['last_seen']}). Its agents may be down too.")
+                # Still calling, but its heartbeats are being refused? Say so,
+                # rather than implying the machine went quiet.
+                refused = con.execute(
+                    "SELECT detail FROM audit_log WHERE actor=? AND target=? "
+                    "AND action='host_heartbeat' AND result='refused' AND at>? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (h["name"], h["name"], h["last_seen"])).fetchone()
+                if refused:
+                    audit(con, "hub", "host_marked_down", target=h["name"],
+                          detail=f"heartbeats refused since {h['last_seen']}")
+                    _alert(con, f"Host '{h['name']}' is still calling, but its heartbeats "
+                                f"are being refused, so it's marked down (last accepted "
+                                f"{h['last_seen']}). Latest reason: {refused['detail']}")
+                else:
+                    audit(con, "hub", "host_marked_down", target=h["name"],
+                          detail=f"no heartbeat since {h['last_seen']}")
+                    _alert(con, f"Host '{h['name']}' stopped sending heartbeats "
+                                f"(last seen {h['last_seen']}). Its agents may be down too.")
                 newly_down.append(h["name"])
     return newly_down
 
