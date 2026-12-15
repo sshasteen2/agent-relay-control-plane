@@ -39,9 +39,9 @@ func hubErr(err error) *HubError {
 	return nil
 }
 
-// IsAuthError reports whether the hub rejected our invite (revoked,
-// unknown, or wrong kind). The process should fail visibly; the human
-// re-invites and the service manager restarts us.
+// IsAuthError reports whether the hub rejected our invite (revoked or
+// unknown). The caller exits 77 — fail visibly; restarting can't help
+// until the human re-invites.
 func IsAuthError(err error) bool {
 	if he := hubErr(err); he != nil {
 		return he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden

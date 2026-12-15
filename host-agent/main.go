@@ -23,10 +23,10 @@ const version = "0.1.0"
 
 // heartbeatLoop exit codes.
 const (
-	exitOK             = 0 // heartbeats done (also the clean-shutdown code)
-	exitFailed         = 1 // -once: register ok but the heartbeat was refused
-	exitAuth           = 77 // hub rejected our invite (sysexits EX_NOPERM): restarting can't help, so the unit stays down until re-invite
-	exitLostRegistration = 3 // hub lost our registration: re-register
+	exitOK               = 0  // heartbeats done (also the clean-shutdown code)
+	exitFailed           = 1  // -once: register ok but the heartbeat was refused
+	exitAuth             = 77 // hub rejected our invite (sysexits EX_NOPERM): restarting can't help, so the unit stays down until re-invite
+	exitLostRegistration = 3  // hub lost our registration: re-register
 )
 
 func main() {

@@ -72,8 +72,8 @@ jobs:
       - name: Assert the hub sees the host, its declared agent, and the audited registration
         run: |
           cd ..
-          python -m agent_relay hosts | tee /dev/stderr | grep -F "ci-host"
-          python -m agent_relay hosts | tee /dev/stderr | grep -F "ci-static"
+          python -m agent_relay hosts | tee /dev/stderr | grep -F "UP" | grep -F "ci-host"
+          python -m agent_relay hosts | grep -F "ci-static"
           python -m agent_relay audit | grep -F "host_register" | grep -F "ci-host"
       - name: Revoke and expect the classified auth exit (77)
         run: |

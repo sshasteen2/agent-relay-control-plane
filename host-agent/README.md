@@ -73,13 +73,16 @@ environment):
 | 0 | success (including a completed `-once` run) |
 | 1 | run failure: config error, or a `-once` heartbeat that the hub refused |
 | 2 | crash or bad flags (Go panic, `flag.Parse`) — restartable |
-| 77 | the hub rejected our invite (revoked, unknown, or wrong kind) |
+| 77 | the hub rejected our invite as revoked or unknown |
 
 Code 77 is sysexits `EX_NOPERM`: restarting can't fix a revoked
 invite, so `relay-host.service` sets `RestartPreventExitStatus=77` and
 the unit stays down — visibly — until the human re-invites, refreshes
 the secret file, and restarts it. Every other non-zero exit is
-restartable, so a crash comes back on its own. The e2e workflow
+restartable, so a crash comes back on its own. One honest caveat:
+wrong-kind invites (an agent invite used on a host call) refuse with
+exit 1 today; the hub's v1 will send 401/403 for those, which moves
+them to this row. The e2e workflow
 (`.github/workflows/host-agent-e2e.yml`) asserts the 77 path against a
 real hub.
 
