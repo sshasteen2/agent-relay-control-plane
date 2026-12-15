@@ -82,6 +82,9 @@ Agent states: `working`, `standby`, `blocked`, `idle`, `done`, `dropped`, `unkno
   unsupported version, or an unknown or missing invite on a `host_*` call
   (actor `unverified`). Refusals of other paths aren't logged, so internet
   noise doesn't flood the log.
+- **A wrong secret is always a 401**, whether it's in the URL or a Bearer
+  header, on local and public relays alike. A host agent can treat 401 as "my
+  invite was revoked" and exit, instead of retrying forever.
 - **Forgetting a host cuts it off:** `relay forget-host <host>` removes it from
   the status view and revokes its host invite, so it can't re-register with its
   old secret. To bring the machine back, create a new invite with

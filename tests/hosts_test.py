@@ -92,6 +92,14 @@ async def main():
           code == 401 and gate_refusals() == before + 1, (code, gate_refusals(), before))
     code, _ = http("/a/bogus-secret-for-test-" + RUN + "/api/list_agents", {})
     check("non-host refusals don't flood the audit log", gate_refusals() == before + 1)
+    bogus = {"Authorization": "Bearer bogus-token-for-test-" + RUN}
+    code, r = http("/api/host_heartbeat", {"agents": []}, headers=bogus)
+    check("unknown Bearer token refused with 401 (same as a bad URL secret)",
+          code == 401 and "token" in r.get("error", ""), (code, r))
+    check("refusal audited: unknown Bearer token at the door", gate_refusals() == before + 2,
+          (gate_refusals(), before))
+    code, r = http("/api/list_agents", {}, headers=bogus)
+    check("unknown Bearer token refused on agent calls too", code == 401, (code, r))
 
     # --- register + heartbeat over REST
     code, r = http(f"/a/{t1}/api/host_register", {"platform": "windows", "agent_version": "0.0.1"})

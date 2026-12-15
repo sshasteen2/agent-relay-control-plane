@@ -292,7 +292,8 @@ INVITE_PATH = re.compile(r"^/a/([A-Za-z0-9_-]{16,})(/.*)$")
 
 class IdentityGate:
     """Turns an invite secret (in the URL path or a Bearer header) into a verified
-    agent name for the rest of the app. In public mode, refuses anyone without one."""
+    agent name for the rest of the app. A secret that doesn't match an invite is
+    refused in both modes; in public mode, so is a call with no secret at all."""
 
     def __init__(self, app, public: bool):
         self.app, self.public = app, public
@@ -314,7 +315,7 @@ class IdentityGate:
             auth = dict(headers).get(b"authorization", b"")
             if auth.startswith(b"Bearer "):
                 agent = core.agent_for_token(auth[7:].decode("latin-1").strip())
-                if not agent and self.public:
+                if not agent:  # a wrong secret is refused even on a local relay
                     _audit_gate_refusal(path, "unknown or revoked invite token")
                     return await _deny(send, "Unknown or revoked invite token.")
         if self.public and not agent:
