@@ -1,0 +1,30 @@
+name: hub
+
+# The Python relay and hub: start throwaway relays (local, then --public) and
+# run every test script against them. tests/run_all.py does the work, so the
+# same thing runs locally with: python tests/run_all.py
+
+on:
+  push:
+    branches: [main]
+    paths: ["agent_relay/**", "tests/**", "requirements.txt", ".github/workflows/hub.yml"]
+  pull_request:
+    paths: ["agent_relay/**", "tests/**", "requirements.txt", ".github/workflows/hub.yml"]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python tests/run_all.py
