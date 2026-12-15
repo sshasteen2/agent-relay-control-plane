@@ -1,0 +1,73 @@
+# relay-host — the host agent (v0, visibility only)
+
+The control plane's per-machine daemon ([issue #3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3)).
+It registers with the hub under its own host invite, then reports every
+agent it can see on this machine, once per heartbeat. It sends no
+commands and accepts none — v0 is view-only, per
+[`docs/decisions.md`](../docs/decisions.md).
+
+Contract: [`docs/host-agent-protocol.md`](../docs/host-agent-protocol.md).
+Message shapes here follow that spec's §3/§4.
+
+## Build
+
+    go build -o relay-host .
+
+No dependencies outside the Go standard library — the binary is static.
+
+## Run
+
+1. On the hub machine, make a host invite:
+   `relay invite <host-name> --host`
+2. On this machine, give the binary the secret (env `RELAY_HOST_SECRET`,
+   or `RELAY_HOST_SECRET_FILE` pointing at a file, or `secret` in the
+   config) and a config if you want non-defaults:
+
+   ```json
+   {
+     "hub_url": "http://127.0.0.1:8765",
+     "herdr_enabled": true,
+     "herdr_bin": "herdr",
+     "herdr_session": "",
+     "static_agents": []
+   }
+   ```
+
+3. `./relay-host -config host-agent.json`
+
+Flags: `-once` (register, one heartbeat, exit — used by tests/CI),
+`-version`. Config keys are overridden by `RELAY_HUB_URL`,
+`RELAY_HOST_SECRET`, `RELAY_HOST_SECRET_FILE`, `RELAY_HOST_NAME`,
+`HERDR_SESSION`.
+
+## What it reports
+
+- **herdr driver** (default on): `herdr agent list` — herdr already
+  detects agents and their state (`working` / `idle` / `blocked` / ...);
+  we read its JSON and never touch terminal output. Set
+  `herdr_session` (or `HERDR_SESSION`) to point at a named session.
+- **static agents**: declared in config for things no driver can see
+  (cloud apps, `external` tooling). State is whatever you declare.
+- Anything unmappable normalizes to `unknown`; a driver error is logged
+  and the heartbeat still goes out with what the other drivers saw.
+
+## Keep it running
+
+As the user, never as a system service (harnesses need your
+environment):
+
+- **Linux**: `relay-host.service` in this folder →
+  `~/.config/systemd/user/`, then
+  `systemctl --user enable --now relay-host` and
+  `loginctl enable-linger`.
+- **Windows**: Task Scheduler → "Run at logon", pointing at
+  `relay-host.exe -config C:\path\to\host-agent.json`. A true Windows
+  service (Session 0) is deliberately not the default: harness CLIs
+  need your profile's environment.
+
+## Tests
+
+    go test ./...
+
+The parser fixtures in `discovery_test.go` were captured live from
+herdr 0.9.5.
