@@ -25,7 +25,7 @@ const version = "0.1.0"
 const (
 	exitOK             = 0 // heartbeats done (also the clean-shutdown code)
 	exitFailed         = 1 // -once: register ok but the heartbeat was refused
-	exitAuth           = 2 // hub rejected our invite; fail visibly for systemd
+	exitAuth           = 77 // hub rejected our invite (sysexits EX_NOPERM): restarting can't help, so the unit stays down until re-invite
 	exitLostRegistration = 3 // hub lost our registration: re-register
 )
 
@@ -67,8 +67,9 @@ func main() {
 		reply, err := registerWithRetry(ctx, client, log)
 		if err != nil {
 			if IsAuthError(err) {
-				log.Error("hub rejected our invite; exiting. Re-invite this host, "+
-					"then the service manager (Restart=on-failure) brings us back", "err", err)
+				log.Error("hub rejected our invite; exiting 77 so the unit stays down. "+
+					"Re-invite this host, refresh the secret file, then "+
+					"run: systemctl --user restart relay-host", "err", err)
 				os.Exit(exitAuth)
 			}
 			log.Error("shutting down during register", "err", err)
@@ -88,8 +89,9 @@ func main() {
 			log.Info("shutting down")
 			return
 		case exitAuth:
-			log.Error("hub rejected our invite; exiting. Re-invite this host, " +
-				"then the service manager (Restart=on-failure) brings us back")
+			log.Error("hub rejected our invite; exiting 77 so the unit stays down. " +
+				"Re-invite this host, refresh the secret file, then " +
+				"run: systemctl --user restart relay-host")
 			os.Exit(exitAuth)
 		case exitLostRegistration:
 			log.Warn("hub lost our registration; re-registering")

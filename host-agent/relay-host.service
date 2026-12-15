@@ -17,6 +17,10 @@ ExecStart=/usr/local/bin/relay-host -config %h/.config/relay-host/host-agent.jso
 Environment=RELAY_HOST_SECRET_FILE=%h/.config/relay-host/secret
 Restart=on-failure
 RestartSec=15
+# Exit 77 = the hub rejected our invite (revoked/unknown/wrong kind).
+# Restarting can't fix that; the unit stays down until the human
+# re-invites, refreshes the secret file, and restarts it.
+RestartPreventExitStatus=77
 
 [Install]
 WantedBy=default.target
