@@ -4,3 +4,5 @@ relay.db*
 exports/
 brief.md
 .Rhistory
+host-agent/relay-host
+host-agent/relay-host.exe
