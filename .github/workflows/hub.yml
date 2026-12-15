@@ -11,6 +11,9 @@ on:
   pull_request:
     paths: ["agent_relay/**", "tests/**", "requirements.txt", ".github/workflows/hub.yml"]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:

@@ -29,6 +29,27 @@ PLAN = [
 ]
 
 
+SCRIPT_TIMEOUT = int(os.environ.get("RELAY_TEST_TIMEOUT", "180"))  # seconds per script
+
+
+def port_answers():
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def wait_until_free(timeout=15):
+    """After stopping a relay, wait for its port to stop answering."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not port_answers():
+            return True
+        time.sleep(0.3)
+    return False
+
+
 def wait_for_port(proc, timeout=30):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -48,6 +69,12 @@ def run_mode(mode, scripts, tmp):
     args = [sys.executable, "-m", "agent_relay", "serve", "--port", str(PORT)]
     if mode == "public":
         args.append("--public")
+    # Something already answering here would make the tests run against the
+    # wrong relay and database, so refuse rather than guess.
+    if port_answers():
+        print(f"!! Port {PORT} is already in use, so the {mode} relay can't start there. "
+              "Stop whatever is using it, or set RELAY_TEST_PORT to another port.")
+        return [f"{mode} relay startup (port {PORT} in use)"]
     log = open(Path(tmp) / f"relay-{mode}.log", "w", encoding="utf-8")
     relay = subprocess.Popen(args, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
     failed = []
@@ -59,16 +86,26 @@ def run_mode(mode, scripts, tmp):
             return [f"{mode} relay startup"]
         for script in scripts:
             print(f"\n=== {script} ({mode} relay)", flush=True)
-            code = subprocess.call([sys.executable, script, URL], cwd=ROOT, env=env)
+            try:
+                code = subprocess.call([sys.executable, script, URL], cwd=ROOT, env=env,
+                                       timeout=SCRIPT_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                print(f"!! {script} ({mode}) didn't finish within {SCRIPT_TIMEOUT}s; "
+                      "counting it as failed.")
+                code = "timeout"
             if code != 0:
-                failed.append(f"{script} ({mode})")
+                failed.append(f"{script} ({mode})" + (" timed out" if code == "timeout" else ""))
     finally:
         relay.terminate()
         try:
             relay.wait(timeout=10)
         except subprocess.TimeoutExpired:
             relay.kill()
+            relay.wait(timeout=10)
         log.close()
+    if not wait_until_free():
+        print(f"!! The {mode} relay stopped, but port {PORT} is still answering.")
+        failed.append(f"{mode} relay shutdown (port {PORT} still in use)")
     return failed
 
 
