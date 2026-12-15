@@ -6,8 +6,8 @@ module, separate from the relay core, so it can change without touching the
 core. v0 is visibility only: the hub records what host agents report and alerts
 the human; it sends no commands.
 
-A host agent connects with its own invite (relay invite <host-name>), calls
-host_register once, then host_heartbeat every HEARTBEAT_EVERY seconds with the
+A host agent connects with its own host invite (relay invite <host-name> --host),
+calls host_register once, then host_heartbeat every HEARTBEAT_EVERY seconds with the
 state of each agent on that machine. A host that misses heartbeats for
 RELAY_HOST_STALE_SECONDS is marked down and the human is alerted.
 """
@@ -157,14 +157,19 @@ def host_heartbeat(host: str, agents: list | None = None,
     agents = agents or []
     if not isinstance(agents, list):
         raise RelayError("agents must be a list of objects.")
-    clean = []
+    clean, seen = [], set()
     for a in agents:
         if not isinstance(a, dict) or not a.get("agent"):
             raise RelayError('Each agent needs at least {"agent": "<name>", "state": "..."}.')
         state = a.get("state", "unknown")
         if state not in AGENT_STATES:
             raise RelayError(f"state must be one of {AGENT_STATES}, got {state!r}.")
-        clean.append((str(a["agent"])[:80], str(a.get("harness", ""))[:80], state,
+        name = str(a["agent"])[:80]
+        if name in seen:
+            raise RelayError(f"Agent '{name}' is listed twice in one heartbeat. "
+                             "Report each agent once.")
+        seen.add(name)
+        clean.append((name, str(a.get("harness", ""))[:80], state,
                       str(a.get("detail", ""))[:500]))
 
     with _con() as con:

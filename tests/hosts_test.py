@@ -110,6 +110,20 @@ async def main():
     check("unknown agent state refused", code == 400 and "state" in r["error"], (code, r))
     code, r = http(f"/a/{t1}/api/host_heartbeat", {"agents": "nope"})
     check("agents must be a list", code == 400, (code, r))
+    code, r = http(f"/a/{t1}/api/host_heartbeat", {"agents": [
+        {"agent": "hermes", "state": "working"}, {"agent": "hermes", "state": "idle"}]})
+    check("same agent twice in one heartbeat refused clearly",
+          code == 400 and "twice" in r["error"], (code, r))
+    check("refused heartbeat leaves the last good report in place",
+          {a["agent"] for a in host(H1)["agents"]} == {"claude-code", "hermes"}, host(H1))
+    code, r = http(f"/a/{t1}/api/host_heartbeat", {
+        "agents": [{"agent": "claude-code", "state": "working"},
+                   {"agent": "hermes", "state": "standby"}],
+        "some_future_field": {"x": 1}})
+    check("host calls ignore unknown fields (REST)", code == 200 and r["ok"], (code, r))
+    code, r = http(f"/a/{ta}/api/list_agents", {"some_future_field": 1})
+    check("agent calls still refuse unknown fields", code == 400 and "bad arguments" in r["error"],
+          (code, r))
 
     # --- alerts on agent changes
     http(f"/a/{t1}/api/host_heartbeat", {"agents": [
@@ -141,6 +155,10 @@ async def main():
         r = data(await c.call_tool("host_heartbeat", {"agents": [
             {"agent": "grok-build", "harness": "grok", "state": "idle"}]}))
         check("MCP host_heartbeat", r.get("ok") is True, r)
+        r = data(await c.call_tool("host_heartbeat", {
+            "agents": [{"agent": "grok-build", "harness": "grok", "state": "idle"}],
+            "some_future_field": "x"}))
+        check("host calls ignore unknown fields (MCP)", r.get("ok") is True, r)
         listed = {h["name"] for h in data(await c.call_tool("list_hosts", {}))}
         check("MCP list_hosts shows both hosts", {H1, H2} <= listed, listed)
 

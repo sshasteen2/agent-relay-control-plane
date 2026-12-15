@@ -180,7 +180,7 @@ def _host_only(verified: str | None, host: str) -> str:
     """Host calls need the host's own invite, even on a local-only relay."""
     if not verified:
         raise core.RelayError("Host agents must connect with their own invite "
-                              "(relay invite <host-name>).")
+                              "(relay invite <host-name> --host).")
     return _resolve(verified, host)
 
 
@@ -258,6 +258,11 @@ async def api_call(request: Request):
     args.pop("force", None)  # force-release is for human's CLI only
     try:
         params = inspect.signature(fn).parameters
+        if request.path_params["tool"].startswith("host_"):
+            # Host calls ignore fields they don't know, so later protocol versions
+            # can add optional fields (spec section 8). Agent calls stay strict, so
+            # a misspelled argument fails loudly instead of being dropped.
+            args = {k: val for k, val in args.items() if k in params}
         if "agent" in params:
             args["agent"] = _resolve(request.headers.get(IDENTITY_HEADER),
                                      args.get("agent", ""))

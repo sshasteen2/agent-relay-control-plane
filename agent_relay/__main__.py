@@ -177,7 +177,7 @@ def main() -> None:
         rows = hosts.list_hosts()
         if not rows:
             print("No hosts yet. A host agent joins with its own invite "
-                  "(relay invite <host-name>).")
+                  "(relay invite <host-name> --host).")
         for h in rows:
             mark = "UP  " if h["status"] == "up" else "DOWN"
             print(f"{mark} {h['name']:<16} last heard {_ago(h['last_seen'])}  "
