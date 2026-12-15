@@ -1,0 +1,89 @@
+name: host-agent-e2e
+
+# End-to-end: build the host agent, start the real hub from this repo,
+# and assert a full register -> heartbeat -> status view -> revoke
+# cycle against it. Triggers on hub changes too (agent_relay/**,
+# requirements.txt): a hub regression must fail this job, not just the
+# Python suite.
+
+on:
+  push:
+    branches: [main]
+    paths: ["host-agent/**", "agent_relay/**", "requirements.txt", ".github/workflows/host-agent-e2e.yml"]
+  pull_request:
+    paths: ["host-agent/**", "agent_relay/**", "requirements.txt", ".github/workflows/host-agent-e2e.yml"]
+
+defaults:
+  run:
+    working-directory: host-agent
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install hub dependencies
+        run: python -m pip install -r requirements.txt
+        working-directory: .
+      - name: Build the host agent
+        run: go build -o relay-host .
+      - name: Start the hub
+        run: |
+          cd ..
+          python -m agent_relay serve --port 8765 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8765/api -o /dev/null && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8765/api -o /dev/null
+      - name: Mint a host invite
+        run: |
+          cd ..
+          python -c "from agent_relay import core, hosts; \
+            token = core.create_invite('ci-host'); \
+            hosts.mark_host_invite('ci-host'); \
+            open('host.secret', 'w').write(token)"
+      - name: Register and send one heartbeat (with a declared static agent)
+        run: |
+          cat > host-agent-ci.json <<'JSON'
+          {
+            "hub_url": "http://127.0.0.1:8765",
+            "name": "ci-host",
+            "herdr_enabled": false,
+            "static_agents": [
+              { "agent": "ci-static", "harness": "custom", "state": "standby", "detail": "declared by CI" }
+            ]
+          }
+          JSON
+          RELAY_HUB_URL=http://127.0.0.1:8765 \
+          RELAY_HOST_SECRET_FILE=../host.secret \
+          ./relay-host -config host-agent-ci.json -once
+      - name: Assert the hub sees the host, its declared agent, and the audited registration
+        run: |
+          cd ..
+          python -m agent_relay hosts | tee /dev/stderr | grep -F "UP" | grep -F "ci-host"
+          python -m agent_relay hosts | grep -F "ci-static"
+          python -m agent_relay audit | grep -F "host_register" | grep -F "ci-host"
+      - name: Revoke and expect the classified auth exit (77)
+        run: |
+          cd ..
+          python -m agent_relay revoke ci-host
+          cd host-agent
+          set +e
+          RELAY_HUB_URL=http://127.0.0.1:8765 \
+          RELAY_HOST_SECRET_FILE=../host.secret \
+          ./relay-host -config host-agent-ci.json -once
+          code=$?
+          set -e
+          test "$code" -eq 77 || { echo "want exit 77 on revoked invite, got $code"; exit 1; }

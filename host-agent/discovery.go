@@ -162,5 +162,5 @@ func (e *herdrError) Error() string {
 // FixedDriver reports one config-declared agent, unchanged.
 type FixedDriver struct{ A Agent }
 
-func (FixedDriver) Name() string                  { return "static" }
-func (f FixedDriver) Agents() ([]Agent, error)    { return []Agent{f.A}, nil }
+func (FixedDriver) Name() string               { return "static" }
+func (f FixedDriver) Agents() ([]Agent, error) { return []Agent{f.A}, nil }

@@ -32,7 +32,6 @@ jobs:
       - run: go test ./...
       - run: go build -o relay-host .
 
-  # End-to-end against the real hub lands here once PR #5 (hub v0)
-  # merges: start the relay from the repo root, create a host invite,
-  # run the built binary with -once, and assert `relay hosts` shows the
-  # host and its agents.
+  # The end-to-end job lives in .github/workflows/host-agent-e2e.yml so
+  # it can also trigger on hub changes (agent_relay/**,
+  # requirements.txt) without running this whole build matrix.
