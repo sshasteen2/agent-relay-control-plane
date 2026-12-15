@@ -1,8 +1,8 @@
 # Hub ↔ host agent protocol (draft of protocol v1)
 
-**Status:** approved draft of protocol v1 (this PR's review). The hub
-(#5) and host agent (#7) currently speak provisional v0 shapes; both
-cut over to v1 in small follow-up PRs after this merges.
+**Status:** approved in #6 as the v1 target. The hub (#5) and host
+agent (#7) are merged and speak the v0 shapes; both cut over to v1 in
+small follow-up PRs.
 
 This is the contract between the hub and the host agent. It is
 language-agnostic on purpose: the hub is Python, the host agent is Go,

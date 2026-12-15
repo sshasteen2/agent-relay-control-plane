@@ -30,8 +30,8 @@ and recorded in [docs/decisions.md](docs/decisions.md):
 | Piece | Where | State |
 |---|---|---|
 | Protocol spec | [#2](https://github.com/sshasteen2/agent-relay-control-plane/issues/2), [docs/host-agent-protocol.md](docs/host-agent-protocol.md) | Merged in [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6) |
-| Host agent v0 | [#3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3) | Built in Go, on `main` via [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6); review fixes in [#7](https://github.com/sshasteen2/agent-relay-control-plane/pull/7) |
-| Hub v0 | [#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4), [docs/hub-v0.md](docs/hub-v0.md) | Working on v0 formats, in review in [#5](https://github.com/sshasteen2/agent-relay-control-plane/pull/5); moves to spec v1 next |
+| Host agent v0 | [#3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3) | Built in Go, on `main` via [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6); review fixes merged in [#7](https://github.com/sshasteen2/agent-relay-control-plane/pull/7) (v0 formats); moves to spec v1 next |
+| Hub v0 | [#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4), [docs/hub-v0.md](docs/hub-v0.md) | Merged in [#5](https://github.com/sshasteen2/agent-relay-control-plane/pull/5) (v0 formats); moves to spec v1 next |
 
 Design principle: the relay core stays lightweight and works on its own. The
 control plane is an optional layer on top of it.
