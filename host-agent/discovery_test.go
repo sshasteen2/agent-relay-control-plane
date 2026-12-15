@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -70,5 +73,74 @@ func TestStaticAgentEmptyHarnessFallsBackToAgent(t *testing.T) {
 	agents, _ := drivers[0].Agents()
 	if agents[0].Harness != "bot" {
 		t.Errorf("harness should fall back to agent name, got %q", agents[0].Harness)
+	}
+}
+
+func TestParseHerdrUnnamedAgentGetsPaneSuffixedName(t *testing.T) {
+	fixture := `{"id":"cli:agent:list","result":{"agents":[{"agent":"codex","agent_status":"working","name":"","pane_id":"w1:p2"}],"type":"agent_list"}}`
+	agents, err := parseHerdrAgents([]byte(fixture))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(agents) != 1 || agents[0].Agent != "codex@w1:p2" {
+		t.Fatalf("want pane-suffixed name, got %+v", agents)
+	}
+}
+
+func TestValidateStaticAgents(t *testing.T) {
+	ok := Config{StaticAgents: []StaticAgent{{Agent: "a"}, {Agent: "b"}}}
+	if err := ValidateStaticAgents(ok); err != nil {
+		t.Fatalf("valid statics rejected: %v", err)
+	}
+	dup := Config{StaticAgents: []StaticAgent{{Agent: "a"}, {Agent: "a"}}}
+	if err := ValidateStaticAgents(dup); err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Fatalf("want duplicate error, got %v", err)
+	}
+	empty := Config{StaticAgents: []StaticAgent{{Agent: "  "}}}
+	if err := ValidateStaticAgents(empty); err == nil {
+		t.Fatal("want empty-name error, got nil")
+	}
+}
+
+func TestCollectDedupesByDetail(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	drivers := []Driver{
+		FixedDriver{A: Agent{Agent: "a", Harness: "x", State: "idle"}},
+		FixedDriver{A: Agent{Agent: "a", Harness: "y", State: "working", Detail: "p9"}},
+	}
+	out := collect(drivers, map[string][]Agent{}, log)
+	if len(out) != 2 {
+		t.Fatalf("want both agents kept, got %d: %+v", len(out), out)
+	}
+	if out[1].Agent != "a@p9" {
+		t.Errorf("collision should suffix with detail, got %q", out[1].Agent)
+	}
+}
+
+type flakyDriver struct{ calls int }
+
+func (flakyDriver) Name() string { return "flaky" }
+func (f *flakyDriver) Agents() ([]Agent, error) {
+	f.calls++
+	if f.calls == 1 {
+		return []Agent{{Agent: "w", Harness: "x", State: "idle"}}, nil
+	}
+	return nil, errors.New("herdr is down")
+}
+
+func TestCollectReReportsLostDriverAgentsAsDropped(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	flaky := &flakyDriver{}
+	lastKnown := map[string][]Agent{}
+	out := collect([]Driver{flaky}, lastKnown, log)
+	if len(out) != 1 || out[0].State != "idle" {
+		t.Fatalf("first pass should succeed, got %+v", out)
+	}
+	out = collect([]Driver{flaky}, lastKnown, log)
+	if len(out) != 1 {
+		t.Fatalf("lost driver agents should be re-reported, got %d", len(out))
+	}
+	if out[0].Agent != "w" || out[0].State != "dropped" || out[0].Detail != "flaky unavailable" {
+		t.Fatalf("want dropped with driver detail, got %+v", out[0])
 	}
 }

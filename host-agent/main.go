@@ -3,8 +3,9 @@
 // Visibility only (issue #3): register with the hub, then report every
 // agent this machine can see, once per heartbeat. No control verbs.
 // Shapes match the hub draft (PR #5) and are provisional until the
-// spec (docs/host-agent-protocol.md, #2) merges; everything hub-shaped
-// lives in protocol.go so the version bump is one file.
+// v1 cutover; everything hub-shaped lives in protocol.go so the
+// version bump is one file. The contract spec is
+// docs/host-agent-protocol.md.
 package main
 
 import (
@@ -19,6 +20,14 @@ import (
 )
 
 const version = "0.1.0"
+
+// heartbeatLoop exit codes.
+const (
+	exitOK             = 0 // heartbeats done (also the clean-shutdown code)
+	exitFailed         = 1 // -once: register ok but the heartbeat was refused
+	exitAuth           = 2 // hub rejected our invite; fail visibly for systemd
+	exitLostRegaiteration = 3 // hub lost our registration: re-register
+)
 
 func main() {
 	cfgPath := flag.String("config", "", "path to config JSON (optional)")
@@ -41,51 +50,102 @@ func main() {
 		log.Error("no invite secret: set secret in config or RELAY_HOST_SECRET")
 		os.Exit(1)
 	}
+	if err := ValidateStaticAgents(cfg); err != nil {
+		log.Error("static_agents", "err", err)
+		os.Exit(1)
+	}
 
 	client := NewClient(cfg)
 	drivers := BuildDrivers(cfg)
+	lastKnown := map[string][]Agent{}
 	log.Info("starting", "host", cfg.Name, "hub", cfg.HubURL, "drivers", driverNames(drivers))
 
-	// Register, with patience: the hub may not be up yet.
-	var reply RegisterReply
-	deadline := time.Now().Add(10 * time.Minute)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	for {
-		reply, err = client.Register()
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			log.Error("register failed", "err", err)
+		reply, err := registerWithRetry(ctx, client, log)
+		if err != nil {
+			if IsAuthError(err) {
+				log.Error("hub rejected our invite; exiting. Re-invite this host, "+
+					"then the service manager (Restart=on-failure) brings us back", "err", err)
+				os.Exit(exitAuth)
+			}
+			log.Error("shutting down during register", "err", err)
 			os.Exit(1)
 		}
-		log.Warn("register failed; retrying in 15s", "err", err)
-		time.Sleep(15 * time.Second)
+		log.Info("registered",
+			"registered_as", reply.Registered,
+			"heartbeat_every_s", reply.HeartbeatEverySeconds,
+			"stale_after_s", reply.StaleAfterSeconds)
+
+		code := heartbeatLoop(ctx, client, drivers, lastKnown, log, reply, *once)
+		if *once {
+			os.Exit(code)
+		}
+		switch code {
+		case exitOK:
+			log.Info("shutting down")
+			return
+		case exitAuth:
+			log.Error("hub rejected our invite; exiting. Re-invite this host, " +
+				"then the service manager (Restart=on-failure) brings us back")
+			os.Exit(exitAuth)
+		case exitLostRegaiteration:
+			log.Warn("hub lost our registration; re-registering")
+		}
 	}
-	log.Info("registered",
-		"registered_as", reply.Registered,
-		"heartbeat_every_s", reply.HeartbeatEverySeconds,
-		"stale_after_s", reply.StaleAfterSeconds)
+}
+
+func registerWithRetry(ctx context.Context, client *Client, log *slog.Logger) (RegisterReply, error) {
+	deadline := time.Now().Add(10 * time.Minute)
+	for {
+		reply, err := client.Register()
+		if err == nil {
+			return reply, nil
+		}
+		// A reachable hub that REFUSES registration never heals by
+		// waiting — missing, revoked, or wrong-kind invite — so fail
+		// immediately with the hub's reason. Only transport trouble
+		// (hub down, network) is worth retrying.
+		if hubErr(err) != nil || IsAuthError(err) {
+			return RegisterReply{}, err
+		}
+		if time.Now().After(deadline) {
+			return RegisterReply{}, err
+		}
+		if ctx.Err() != nil {
+			return RegisterReply{}, ctx.Err()
+		}
+		log.Warn("register failed; retrying in 15s", "err", err)
+		sleepCtx(ctx, 15*time.Second)
+	}
+}
+
+func heartbeatLoop(ctx context.Context, client *Client, drivers []Driver,
+	lastKnown map[string][]Agent, log *slog.Logger, reply RegisterReply, once bool) int {
 
 	interval := time.Duration(reply.HeartbeatEverySeconds) * time.Second
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	send := func() {
-		agents := collect(drivers, log)
-		if err := client.Heartbeat(agents); err != nil {
+	send := func() error {
+		agents := collect(drivers, lastKnown, log)
+		err := client.Heartbeat(agents)
+		if err != nil {
 			log.Warn("heartbeat failed", "err", err)
 		} else {
 			log.Info("heartbeat sent", "agents", len(agents))
 		}
+		return err
 	}
 
-	send()
-	if *once {
-		return
+	if err := send(); err != nil && once {
+		return exitFailed
+	}
+	if once {
+		return exitOK
 	}
 
 	ticker := time.NewTicker(interval)
@@ -93,23 +153,67 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
-			log.Info("shutting down")
-			return
+			return exitOK
 		case <-ticker.C:
-			send()
+			if err := send(); err != nil {
+				if IsAuthError(err) {
+					return exitAuth
+				}
+				if IsNotRegistered(err) {
+					return exitLostRegaiteration
+				}
+			}
 		}
 	}
 }
 
-func collect(drivers []Driver, log *slog.Logger) []Agent {
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+// collect runs every driver and merges their agents into one list with
+// unique names. When a driver fails, its last known agents are
+// re-reported as dropped (detail: "<driver> unavailable") so the hub
+// alerts instead of the agents vanishing silently from the view.
+func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) []Agent {
 	var out []Agent
+	seen := map[string]string{} // agent name -> driver that claimed it
 	for _, d := range drivers {
 		agents, err := d.Agents()
 		if err != nil {
 			log.Warn("driver", "driver", d.Name(), "err", err)
+			for _, a := range lastKnown[d.Name()] {
+				a.State = "dropped"
+				a.Detail = d.Name() + " unavailable"
+				out = append(out, a)
+			}
 			continue
 		}
-		out = append(out, agents...)
+		for _, a := range agents {
+			if first, clash := seen[a.Agent]; clash {
+				cand := a.Agent
+				if a.Detail != "" {
+					cand = a.Agent + "@" + a.Detail
+				}
+				if seen[cand] != "" {
+					cand = a.Agent + "@" + d.Name()
+				}
+				if seen[cand] != "" {
+					log.Warn("duplicate agent dropped from heartbeat",
+						"name", a.Agent, "driver", d.Name(), "first_from", first)
+					continue
+				}
+				a.Agent = cand
+			}
+			seen[a.Agent] = d.Name()
+			out = append(out, a)
+		}
+		lastKnown[d.Name()] = agents
 	}
 	return out
 }

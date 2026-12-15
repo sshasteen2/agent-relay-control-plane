@@ -101,3 +101,34 @@ func TestNilAgentsSendsEmptyList(t *testing.T) {
 		t.Fatalf("agents should serialize as a list, got %v", hbBody["agents"])
 	}
 }
+
+func TestAuthAndRegistrationClassification(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/host_heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer revoked" {
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]any{"error": "Unknown or revoked invite URL."})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{
+			"error": "host 'testhost' is not registered; register first"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	revoked := NewClient(Config{HubURL: srv.URL, Secret: "revoked"})
+	err := revoked.Heartbeat(nil)
+	if !IsAuthError(err) {
+		t.Fatalf("revoked secret should classify as auth error, got %v", err)
+	}
+
+	registered := NewClient(Config{HubURL: srv.URL, Secret: "valid"})
+	err = registered.Heartbeat(nil)
+	if !IsNotRegistered(err) {
+		t.Fatalf("want not-registered classification, got %v", err)
+	}
+	if IsAuthError(err) {
+		t.Error("a 400 must not classify as auth error")
+	}
+}
