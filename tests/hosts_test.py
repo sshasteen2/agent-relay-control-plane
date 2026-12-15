@@ -1,4 +1,4 @@
-"""Check the control-plane hub side (v0): hosts, heartbeats, alerts, audit log.
+"""Check the control-plane hub side (v1, and v0 still accepted): hosts, heartbeats, alerts, audit log.
 
   RELAY_DB=<same db as the relay> python tests/hosts_test.py [http://127.0.0.1:8765]
 
@@ -20,6 +20,7 @@ from agent_relay import core, hosts  # noqa: E402
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
 RUN = uuid.uuid4().hex[:6]
 H1, H2, AGENT = f"host-a-{RUN}", f"host-b-{RUN}", f"plain-agent-{RUN}"
+H3, H4 = f"host-c-{RUN}", f"host-d-{RUN}"  # v1 host; invited but never registered
 
 
 def http(path, body=None, headers=None, method=None):
@@ -61,18 +62,23 @@ async def main():
     t2 = core.create_invite(H2)
     hosts.mark_host_invite(H2)
     ta = core.create_invite(AGENT)  # an ordinary agent invite
+    t3 = core.create_invite(H3)
+    hosts.mark_host_invite(H3)
+    t4 = core.create_invite(H4)
+    hosts.mark_host_invite(H4)
 
     # --- who may act as a host
     code, r = http("/api/host_register", {"host": H1})
-    check("no invite: can't register a host", code in (400, 401), (code, r))
+    check("no invite: can't register a host (401)", code == 401, (code, r))
     code, r = http(f"/a/{ta}/api/host_register", {})
-    check("agent invite can't pose as a host", code == 400 and "host invite" in r["error"],
-          (code, r))
+    check("agent invite can't pose as a host (403, so host agents exit 77)",
+          code == 403 and "host invite" in r["error"], (code, r))
     code, r = http(f"/a/{t1}/api/host_register", {"host": H2})
-    check("host can't register under another host's name", code == 400, (code, r))
+    check("host can't register under another host's name", code == 403, (code, r))
     code, r = http(f"/a/{t1}/api/host_register", {"v": 99})
-    check("unknown protocol version refused", code == 400 and "version" in r["error"],
-          (code, r))
+    check("unknown protocol version refused with unsupported_version and our versions",
+          code == 400 and r["error"]["code"] == "unsupported_version"
+          and r["error"]["versions"] == [0, 1], (code, r))
 
     # --- refused host calls land in the audit log
     refused = {(e["actor"], e["action"], e["target"]) for e in hosts.list_audit(1000)
@@ -95,7 +101,8 @@ async def main():
     bogus = {"Authorization": "Bearer bogus-token-for-test-" + RUN}
     code, r = http("/api/host_heartbeat", {"agents": []}, headers=bogus)
     check("unknown Bearer token refused with 401 (same as a bad URL secret)",
-          code == 401 and "token" in r.get("error", ""), (code, r))
+          code == 401 and r["error"]["code"] == "unauthorized"
+          and "token" in r["error"]["message"], (code, r))
     check("refusal audited: unknown Bearer token at the door", gate_refusals() == before + 2,
           (gate_refusals(), before))
     code, r = http("/api/list_agents", {}, headers=bogus)
@@ -150,6 +157,84 @@ async def main():
     check("heartbeat list replaces the old one",
           [a["agent"] for a in host(H1)["agents"]] == ["claude-code"], host(H1))
 
+    # --- protocol v1 (spec #6, plan #13)
+    v1 = {"v": 1, "name": H3, "os": "linux", "host_agent": "0.2.0",
+          "drivers": ["herdr", "headless"], "actions": ["status.get", "agent.wake"]}
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "name": ""})
+    check("v1: register without a name is a structured bad_request",
+          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "name": H1})
+    check("v1: name that isn't the invite's is refused 403 unauthorized",
+          code == 403 and r["error"]["code"] == "unauthorized", (code, r))
+    check("v1: name mismatch is audited",
+          any(e["actor"] == H3 and e["action"] == "host_register" and e["result"] == "refused"
+              and H1 in e["detail"] for e in hosts.list_audit(1000)))
+    code, r = http(f"/a/{ta}/api/host_register", {**v1, "name": AGENT})
+    check("v1: agent invite refused 403 with a structured error",
+          code == 403 and r["error"]["code"] == "unauthorized", (code, r))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "drivers": "herdr"})
+    check("v1: drivers must be a list", code == 400 and r["error"]["code"] == "bad_request",
+          (code, r))
+    code, r = http(f"/a/{t3}/api/host_register", v1)
+    check("v1: register reply is v1 with tier_ceiling 1 and versions [0, 1]",
+          code == 200 and r["v"] == 1 and r["registered"] == H3 and r["tier_ceiling"] == 1
+          and r["versions"] == [0, 1] and r["heartbeat_every_seconds"] > 0, (code, r))
+    h = host(H3)
+    check("v1: os, host_agent, drivers and actions stored",
+          h and h["platform"] == "linux" and h["agent_version"] == "0.2.0"
+          and h["drivers"] == ["herdr", "headless"] and h["actions"] == v1["actions"]
+          and h["tier_ceiling"] == 1, h)
+    code, r = http(f"/a/{t1}/api/host_register", {"v": 0, "platform": "windows"})
+    check("v0: register reply keeps the v0 shape",
+          code == 200 and r["v"] == 0 and "tier_ceiling" not in r and "versions" not in r,
+          (code, r))
+
+    code, r = http(f"/a/{t3}/api/host_heartbeat", {"v": 1, "agents": [
+        {"agent": "reviewer", "harness": "claude-code", "state": "working",
+         "accepts_mid_turn_input": True},
+        {"agent": "scribe", "harness": "hermes", "state": "standby"}]})
+    check("v1: heartbeat reply is v1", code == 200 and r["v"] == 1 and r["ok"], (code, r))
+    first = {a["agent"]: a for a in host(H3)["agents"]}
+    check("v1: since set by the hub, accepts_mid_turn_input kept (null when not sent)",
+          first["reviewer"]["since"] and first["reviewer"]["accepts_mid_turn_input"] is True
+          and first["scribe"]["accepts_mid_turn_input"] is None, first)
+    check("host-reported agents carry source 'host'",
+          all(a["source"] == "host" for a in first.values()), first)
+    await asyncio.sleep(1.2)  # the hub's clock has one-second resolution
+    http(f"/a/{t3}/api/host_heartbeat", {"v": 1, "agents": [
+        {"agent": "reviewer", "harness": "claude-code", "state": "working"},
+        {"agent": "scribe", "harness": "hermes", "state": "working"}]})
+    second = {a["agent"]: a for a in host(H3)["agents"]}
+    check("since carried over while the state holds",
+          second["reviewer"]["since"] == first["reviewer"]["since"], (first, second))
+    check("since reset when the state changes",
+          second["scribe"]["since"] > first["scribe"]["since"], (first, second))
+    code, r = http(f"/a/{t3}/api/host_heartbeat", {"v": 1, "agents": [
+        {"agent": "reviewer", "state": "working", "accepts_mid_turn_input": "yes"}]})
+    check("v1: accepts_mid_turn_input must be a bool",
+          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    code, r = http(f"/a/{t3}/api/host_heartbeat", {"v": 1, "agents": "nope"})
+    check("v1: heartbeat errors are structured",
+          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    code, r = http(f"/a/{t4}/api/host_heartbeat", {"v": 1, "agents": []})
+    check("v1: heartbeat before register is unknown_host",
+          code == 400 and r["error"]["code"] == "unknown_host", (code, r))
+    code, r = http(f"/a/{t4}/api/host_heartbeat", {"v": 0, "agents": []})
+    check("v0: heartbeat before register keeps the flat 'not registered' text",
+          code == 400 and "not registered" in r["error"], (code, r))
+
+    core.register(AGENT, "test agent", "curl")
+    status = {(r["agent"], r["source"]) for r in hosts.list_status()}
+    check("unified status lists host-reported and direct agents with their source",
+          {("reviewer", "host"), (AGENT, "direct")} <= status, status)
+    code, r = http(f"/a/{ta}/api/list_status", {})
+    check("list_status over REST", code == 200 and any(x["agent"] == AGENT for x in r),
+          (code, r))
+    classes = {(e["actor"], e["actor_class"]) for e in hosts.list_audit(1000)
+               if RUN in e["actor"]}
+    check("audit rows carry the actor's identity class",
+          {(H3, "host"), (AGENT, "agent")} <= classes, classes)
+
     # --- the same over MCP
     async with Client(f"{BASE}/a/{ta}/mcp") as c:
         r = data(await c.call_tool("host_heartbeat", {"agents": []}))
@@ -158,6 +243,9 @@ async def main():
           any(e["actor"] == AGENT and e["action"] == "host_heartbeat" and e["result"] == "refused"
               for e in hosts.list_audit(1000)))
     async with Client(f"{BASE}/a/{t2}/mcp") as c:
+        r = data(await c.call_tool("host_register", {"v": 1, "name": H1}))
+        check("MCP: v1 name mismatch is a structured unauthorized error",
+              r.get("error", {}).get("code") == "unauthorized", r)
         r = data(await c.call_tool("host_register", {"platform": "linux"}))
         check("MCP host_register with invite", r.get("registered") == H2, r)
         r = data(await c.call_tool("host_heartbeat", {"agents": [
@@ -210,6 +298,8 @@ async def main():
     check("audit entries carry a tier", all(e["tier"] in hosts.TIERS for e in audit), audit)
 
     # --- forgetting a host cuts it off (and cleans up)
+    for name in (H3, H4):
+        hosts.forget_host(name)
     for name in (H1, H2):
         check(f"forget-host works ({name[:6]})", hosts.forget_host(name))
     check("forgotten hosts leave the status view", not host(H1) and not host(H2))

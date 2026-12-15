@@ -181,13 +181,22 @@ def main() -> None:
         for h in rows:
             mark = "UP  " if h["status"] == "up" else "DOWN"
             print(f"{mark} {h['name']:<16} last heard {_ago(h['last_seen'])}  "
-                  f"{h['platform'] or ''} {h['agent_version'] or ''}".rstrip())
+                  f"{h['platform'] or ''} {h['agent_version'] or ''}  "
+                  f"tier ceiling {h['tier_ceiling']}".rstrip())
             for ag in h["agents"]:
                 detail = f"  ({ag['detail']})" if ag["detail"] else ""
-                print(f"       {ag['agent']:<18} {ag['state']:<8} {ag['harness'] or ''}{detail}")
+                since = f" for {_ago(ag['since'])[:-4]}" if ag["since"] else ""
+                print(f"       {ag['agent']:<18} {ag['state'] + since:<20} "
+                      f"{ag['harness'] or ''}{detail}")
+        direct = [r for r in hosts.list_status() if r["source"] == "direct"]
+        if direct:
+            print("Direct (connected to the relay themselves):")
+            for r in direct:
+                print(f"       {r['agent']:<18} {r['state']:<20} {r['harness'] or ''}  "
+                      f"last active {_ago(r['last_seen'])}")
     elif a.cmd == "audit":
         for e in hosts.list_audit(a.n):
-            print(f"[{e['at']}] {e['actor']} {e['action']} ({e['tier']}) "
+            print(f"[{e['at']}] {e['actor']} {e['action']} (tier {e['tier']}) "
                   f"{e['target']} {e['result']} {e['detail']}".rstrip())
     elif a.cmd == "forget-host":
         print(f"Forgot {a.host} and revoked its host invite. To bring it back: "

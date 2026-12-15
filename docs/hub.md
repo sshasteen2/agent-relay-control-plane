@@ -1,0 +1,160 @@
+# The hub: what it does today
+
+Tracking issues: [#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4)
+(v0), [#13](https://github.com/sshasteen2/agent-relay-control-plane/issues/13) (v1).
+Code: [`agent_relay/hosts.py`](../agent_relay/hosts.py), kept separate from the
+relay core.
+
+The hub speaks **protocol v1**, as defined in
+[`host-agent-protocol.md`](host-agent-protocol.md), and **still accepts v0**, so
+host agents can upgrade one at a time. Each reply mirrors the request's `v`.
+See [v0 is still accepted](#v0-is-still-accepted) below.
+
+The hub is **visibility only** so far: it records what host agents report and
+alerts the human. It sends no commands.
+
+## Joining as a host
+
+The human creates a **host invite**, an ordinary relay invite marked as being for
+a machine:
+
+```
+relay invite laptop --host
+```
+
+Host calls are refused without a host invite, even on a local-only relay. An
+agent's invite can't be used to pose as a machine, and a host can't report under
+another host's name.
+
+Running `relay invite <host>` again *without* `--host` replaces the secret with an
+ordinary agent invite, so the machine can no longer act as a host.
+
+## Calls a host agent makes
+
+Over REST (`POST /api/<call>` with `Authorization: Bearer <secret>`, or
+`POST /a/<secret>/api/<call>`, JSON body) or MCP (`/a/<secret>/mcp`). Host calls
+ignore fields they don't recognize, so later versions can add optional fields;
+agent calls stay strict.
+
+**`host_register`**: once at startup, and again after a restart.
+
+```json
+{"v": 1, "name": "laptop", "os": "windows", "host_agent": "0.2.0",
+ "drivers": ["herdr", "headless"], "actions": ["status.get"]}
+```
+Reply:
+```json
+{"v": 1, "registered": "laptop", "tier_ceiling": 1,
+ "heartbeat_every_seconds": 30, "stale_after_seconds": 90, "versions": [0, 1]}
+```
+
+`name` must be the invite's own name. `tier_ceiling` is 1 (view) for every host
+until commands exist; the human will raise it per host. It is never derived
+from the `actions` a host advertises.
+
+**`host_heartbeat`**: every `heartbeat_every_seconds`, with the full list of
+agents on the machine. The list replaces the previous one. Each agent may
+appear only once; a heartbeat that lists one twice is refused, and the last good
+report stays in place.
+
+```json
+{"v": 1, "agents": [
+  {"agent": "claude-code", "harness": "claude-code", "state": "working",
+   "accepts_mid_turn_input": true},
+  {"agent": "hermes", "harness": "hermes", "state": "blocked", "detail": "approval needed"}
+]}
+```
+Reply: `{"v": 1, "ok": true, "next_heartbeat_in_seconds": 30}`
+
+Agent states: `working`, `standby`, `blocked`, `idle`, `done`, `dropped`, `unknown`.
+`accepts_mid_turn_input` is optional and shown as `null` when not sent. Hosts
+don't send `since`: the hub keeps it per agent from its own clock, carried over
+while the state holds and reset when it changes.
+
+**`list_hosts`**: anyone connected can read the machines and their agents.
+
+**`list_status`**: the unified view, one row per agent, each with a `source`:
+`"host"` for agents a host agent reports, `"direct"` for agents connected to the
+relay themselves (like Grok Bot), whose state is known only as `standby` or
+`unknown`.
+
+### Errors
+
+Errors on host calls are structured, with HTTP status by code:
+
+```json
+{"error": {"code": "unauthorized", "message": "..."}}
+```
+
+| Code | HTTP | When |
+|---|---|---|
+| `unauthorized` | 401 | missing, unknown or revoked invite |
+| `unauthorized` | 403 | an agent invite on a host call, or a `name` that isn't the invite's |
+| `unknown_host` | 400 | a heartbeat before `host_register` (register again) |
+| `unsupported_version` | 400 | a `v` the hub doesn't speak; also carries `"versions": [0, 1]` |
+| `bad_request` | 400 | anything else malformed |
+
+A host agent treats 401 and 403 as final (the Go host agent exits 77).
+
+## v0 is still accepted
+
+A request with `"v": 0`, or no `v`, gets the v0 shapes, unchanged from before v1:
+
+- `host_register` takes `platform` and `agent_version` (stored where v1's `os`
+  and `host_agent` go), and its reply has no `tier_ceiling` or `versions`.
+- Errors are a flat string, `{"error": "..."}`, and a heartbeat before register
+  still says "not registered", which v0 host agents match on.
+- **What v0 callers see differently:** a refusal of *who* is calling now uses 401/403
+  instead of 400 (an agent invite on a host call is 403), and refusals at the
+  door on `host_*` paths have the structured body. Host agents decide on the
+  status alone, so a v0 host agent now exits 77 there instead of retrying.
+
+The hub will drop v0 once no v0 host agents are left.
+
+## What the hub does with it
+
+- **Status view:** `relay hosts` lists every machine (UP or DOWN, when it was last
+  heard from, its tier ceiling), the agents on it and how long each has been in
+  its state, then the agents connected directly.
+- **Drop-off alerts:** a background watchdog checks every 15 seconds. A host that
+  misses heartbeats for `RELAY_HOST_STALE_SECONDS` (default 90) is marked DOWN,
+  and the human is alerted once. They're told again when it comes back.
+- **Agent alerts:** the human is alerted when a host reports an agent newly
+  `dropped` or newly `blocked`. No repeats while the state stays the same.
+- **Where alerts go:** the relay's console, and the `alerts` thread
+  (`relay tail --thread alerts`).
+- **Audit log:** registrations, host invites, hosts marked down, and forgotten
+  hosts, each with an actor, the actor's identity class (`human`, `agent`,
+  `host` or `hub`), a target and a numbered tier (1 view, 2 interact,
+  3 lifecycle, 4 human only). Rows written before v1 used tier names; they are
+  shown as numbers, never rewritten. `relay audit` shows it. Every control verb
+  will be logged here too.
+- **Refused host calls are audited** with `result: refused` and the reason:
+  an agent invite posing as a host, a host reporting under another name, an
+  unsupported version, or an unknown or missing invite on a `host_*` call
+  (actor `unverified`). Refusals of other paths aren't logged, so internet
+  noise doesn't flood the log.
+- **Forgetting a host cuts it off:** `relay forget-host <host>` removes it from
+  the status view and revokes its host invite, so it can't re-register with its
+  old secret. To bring the machine back, create a new invite with
+  `relay invite <host> --host`. The audit log keeps its history.
+- **Revoking isn't forgetting:** `relay revoke <host>` only cancels the invite.
+  The machine stays in the status view and will show as DOWN, with a drop-off
+  alert. Use `forget-host` to remove a machine for good.
+
+## Upgrades and rollback
+
+The hub upgrades its tables itself on start, tracked in a `schema_versions`
+table (one row per component, since `relay.db` is shared with the relay core).
+Upgrades only add: new tables, or new nullable columns, never on a table an
+older hub inserts into without naming columns. Per-agent fields therefore live
+in `host_agent_meta`, not `host_agents`. So rolling back is just running the
+previous version; `tests/migration_test.py` proves it by replaying the v0 hub's
+SQL against an upgraded database.
+
+## Settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `RELAY_HEARTBEAT_SECONDS` | 30 | How often the hub asks hosts to send a heartbeat |
+| `RELAY_HOST_STALE_SECONDS` | 90 | Silence after which a host is marked down |
