@@ -1,6 +1,8 @@
-# Hub ↔ host agent protocol (v0 draft)
+# Hub ↔ host agent protocol (draft of protocol v1)
 
-**Status:** draft for discussion — nothing here is built yet.
+**Status:** approved draft of protocol v1 (this PR's review). The hub
+(#5) and host agent (#7) currently speak provisional v0 shapes; both
+cut over to v1 in small follow-up PRs after this merges.
 
 This is the contract between the hub and the host agent. It is
 language-agnostic on purpose: the hub is Python, the host agent is Go,
@@ -47,7 +49,13 @@ and the spec is what lets either side change without breaking the other.
 | Heartbeat + status | host → hub | `host_heartbeat` |
 | Fetch commands | host → hub | `host_fetch` (long poll, v1) |
 | Ack command result | host → hub | `host_result` (v1) |
+| Escalate a blocked agent's card | host → hub | `host_escalate` (v1) |
 | Status view | any reader → hub | `list_hosts` |
+
+v0 carries escalation state in the heartbeat (`state: "blocked"`, which
+the hub alerts on). `host_escalate` (v1) delivers the full card of §6 —
+structured options and an escalation id — immediately instead of at the
+next heartbeat; the hub dedupes on the escalation id.
 
 Calls are ordinary relay tools: reachable as MCP tools at
 `/a/<secret>/mcp` and as REST calls at `/a/<secret>/api/<call>` — the
@@ -74,6 +82,12 @@ reboots resume the same identity and the same queued commands — nothing
 comes back as a new host. How long the hub keeps undelivered commands
 (a TTL is fine) is hub policy; the requirement is only that commands are
 never lost silently.
+
+A `name` that doesn't match the invite identity is refused with
+`unauthorized` and audited — the hub knows the host by its invite.
+`tier_ceiling` caps the command tiers (1–3) the hub will deliver to
+this host; tier 4 (`agent.answer`) is gated by the issuer — only human
+identities issue it — not by the ceiling.
 
 `host_heartbeat` doubles as the heartbeat; a host that stops reporting
 goes stale on the hub's side (drop-off alerts), and its queued commands
@@ -195,23 +209,31 @@ When an actuator reports `blocked`, the host agent escalates:
 
 - Command ids are unique and the host agent dedupes on them.
 - `result` carries one of: `applied`, `rejected` (with reason),
-  `unsupported`, `failed` (with detail), or — for `agent.prompt` —
-  `submitted-unknown`: the actuator submitted but the turn's fate is
-  unproven. `submitted-unknown` is never retried automatically; a human
-  decides whether to resend.
+  `expired`, `unsupported`, `failed` (with detail), or — for
+  `agent.prompt` — `submitted-unknown`: the actuator submitted but the
+  turn's fate is unproven. `submitted-unknown` is never retried
+  automatically; a human decides whether to resend.
+- Commands carry an optional `expires_at` (UTC); the hub applies its
+  own default TTL as well. Expired commands are never delivered late:
+  the hub records outcome `expired`, reports it to the issuer, and
+  drops the command from the queue.
 - Acks are idempotent: re-sending a result for the same command id
   changes nothing.
 
 ## 8. Versioning and errors
 
-- `v` is a major version. Within v1, changes are additive (new optional
-  fields, new actions). A breaking change bumps `v` and both sides keep
-  speaking the old version until upgraded.
-- Every error is structured: `{"error": {"code": "...", "message": "..."}}`.
-  Codes are few and stable: `unauthorized`, `unknown_host`,
-  `unsupported_action`, `bad_request`, `stale_escalation`,
-  `rate_limited`. The hub may throttle any identity; limits themselves
-  are hub policy, but the code is reserved now.
+- `v` is a major version. Within v1, changes are additive: senders may
+  add new optional fields and new actions, and receivers must ignore
+  fields they don't recognize. A breaking change bumps `v` and both
+  sides keep speaking the old version until upgraded.
+- Errors on the `host_*` calls (and auth failures on them) are
+  structured: `{"error": {"code": "...", "message": "..."}}`. Existing
+  agent tool error shapes are unchanged in v1 — widening structured
+  errors to them is a separate later change. Codes are few and stable:
+  `unauthorized`, `unknown_host`, `unsupported_action`, `bad_request`,
+  `stale_escalation`, `rate_limited`. The hub may throttle any
+  identity; limits themselves are hub policy, but the code is reserved
+  now.
 
 ## 9. Audit
 
