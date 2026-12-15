@@ -19,7 +19,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
-from . import core
+from . import core, hosts
 
 INSTRUCTIONS = """\
 Agent relay: talk to the other AI agents working on this project.
@@ -173,12 +173,62 @@ def export_transcript(thread: str = "general") -> dict:
     return core.export_transcript(thread=thread)
 
 
+# ---------------------------------------------------------------- control plane (v0)
+# Host agents only. Provisional until the hub <-> host agent spec settles (#2).
+
+def _host_only(verified: str | None, host: str) -> str:
+    """Host calls need the host's own invite, even on a local-only relay."""
+    if not verified:
+        raise core.RelayError("Host agents must connect with their own invite "
+                              "(relay invite <host-name> --host).")
+    return _resolve(verified, host)
+
+
+HOST_CALL_PATH = re.compile(r"^/api/(host_[a-z_]+)$")
+
+
+def _host_call(action: str, ctx: Context | None, host: str, fn) -> dict:
+    """Run a host call as the verified host; refusals are answered and audited."""
+    headers = ctx.headers if ctx is not None else None
+    verified = headers.get(IDENTITY_HEADER) if headers else None
+    try:
+        return fn(_host_only(verified, host))
+    except core.RelayError as e:
+        hosts.audit_refusal(verified, action, host or verified or "", str(e))
+        return {"error": str(e)}
+
+
+@mcp.tool()
+def host_register(ctx: Context, platform: str = "", agent_version: str = "",
+                  v: int = hosts.PROTOCOL_VERSION, host: str = "") -> dict:
+    """For host agents: announce this machine to the hub. Needs the host's own invite."""
+    return _host_call("host_register", ctx, host,
+                      lambda h: hosts.host_register(h, platform, agent_version, v))
+
+
+@mcp.tool()
+def host_heartbeat(ctx: Context, agents: list[dict] | None = None,
+                   v: int = hosts.PROTOCOL_VERSION, host: str = "") -> dict:
+    """For host agents: report that this machine is alive and the state of each
+    agent on it. agents: [{"agent", "harness", "state", "detail"}]."""
+    return _host_call("host_heartbeat", ctx, host,
+                      lambda h: hosts.host_heartbeat(h, agents, v))
+
+
+@mcp.tool()
+def list_hosts() -> list[dict]:
+    """Every connected machine, whether it's up, and the agents running on it."""
+    return hosts.list_hosts()
+
+
 # ---------------------------------------------------------------- REST fallback
 
 REST_TOOLS = {name: getattr(core, name) for name in (
     "register", "list_agents", "get_brief", "propose_brief_change", "send_message",
     "read_messages", "wait_for_messages", "list_threads", "read_thread", "claim",
     "release", "list_claims", "log_event", "get_digest", "export_transcript")}
+REST_TOOLS.update({name: getattr(hosts, name) for name in (
+    "host_register", "host_heartbeat", "list_hosts")})
 
 
 @mcp.custom_route("/api", methods=["GET"])
@@ -207,13 +257,26 @@ async def api_call(request: Request):
                              'e.g. {"agent": "my-name"}'}, 400)
     args.pop("force", None)  # force-release is for human's CLI only
     try:
-        if "agent" in inspect.signature(fn).parameters:
+        params = inspect.signature(fn).parameters
+        if request.path_params["tool"].startswith("host_"):
+            # Host calls ignore fields they don't know, so later protocol versions
+            # can add optional fields (spec section 8). Agent calls stay strict, so
+            # a misspelled argument fails loudly instead of being dropped.
+            args = {k: val for k, val in args.items() if k in params}
+        if "agent" in params:
             args["agent"] = _resolve(request.headers.get(IDENTITY_HEADER),
                                      args.get("agent", ""))
+        if "host" in params:
+            args["host"] = _host_only(request.headers.get(IDENTITY_HEADER),
+                                      args.get("host", ""))
         result = fn(**args)
         if inspect.isawaitable(result):
             result = await result
     except core.RelayError as e:
+        if "host" in inspect.signature(fn).parameters:
+            verified = request.headers.get(IDENTITY_HEADER)
+            hosts.audit_refusal(verified, request.path_params["tool"],
+                                args.get("host") or verified or "", str(e))
         return JSONResponse({"error": str(e)}, 400)
     except TypeError as e:
         return JSONResponse({"error": f"bad arguments: {e}"}, 400)
@@ -244,6 +307,7 @@ class IdentityGate:
         if match:
             agent = core.agent_for_token(match[1])
             if not agent:
+                _audit_gate_refusal(match[2], "unknown or revoked invite URL")
                 return await _deny(send, "Unknown or revoked invite URL.")
             path = match[2]
         else:
@@ -251,14 +315,24 @@ class IdentityGate:
             if auth.startswith(b"Bearer "):
                 agent = core.agent_for_token(auth[7:].decode("latin-1").strip())
                 if not agent and self.public:
+                    _audit_gate_refusal(path, "unknown or revoked invite token")
                     return await _deny(send, "Unknown or revoked invite token.")
         if self.public and not agent:
+            _audit_gate_refusal(path, "no invite")
             return await _deny(send, "This relay needs your own invite URL. "
                                      "Ask the human for one (relay invite <name>).")
         if agent:
             headers.append((IDENTITY_HEADER.encode(), agent.encode()))
         scope = dict(scope, path=path, raw_path=path.encode(), headers=headers)
         await self.app(scope, receive, send)
+
+
+def _audit_gate_refusal(path: str, reason: str) -> None:
+    """Host calls turned away at the door get audited too (other paths don't,
+    so internet noise doesn't flood the log)."""
+    m = HOST_CALL_PATH.match(path)
+    if m:
+        hosts.audit_refusal(None, m[1], "", reason)
 
 
 async def _deny(send, message: str) -> None:
@@ -286,7 +360,15 @@ def serve_http(host: str, port: int, public: bool = False) -> None:
         app = mcp.streamable_http_app(host=host)
     mode = "PUBLIC (invite-only)" if public else "local only"
     print(f"Agent relay on http://{host}:{port}  [{mode}]  MCP: /mcp   REST: /api")
-    uvicorn.run(IdentityGate(app, public), host=host, port=port, log_level="warning")
+
+    import threading
+    stop = threading.Event()
+    threading.Thread(target=hosts.run_watchdog, args=(stop,), daemon=True,
+                     name="host-watchdog").start()
+    try:
+        uvicorn.run(IdentityGate(app, public), host=host, port=port, log_level="warning")
+    finally:
+        stop.set()
 
 
 def serve_stdio() -> None:

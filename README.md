@@ -14,18 +14,24 @@ The relay already handles one hub with agents connecting from multiple hosts,
 several harnesses per host, each with its own invite URL. The goal here is to
 go from *agents talking to each other* to *managing the agents themselves*.
 
-Ideas being explored (nothing below is built yet):
+The plan, agreed in [#1](https://github.com/sshasteen2/agent-relay-control-plane/issues/1)
+and recorded in [docs/decisions.md](docs/decisions.md):
 
-- **A view of every host**: which harnesses and sessions are running where,
-  and whether each agent is active, on standby, or has dropped off.
-- **Session control**: starting, stopping and waking agent sessions on any
-  connected host, instead of going into each app by hand.
-- **A small host agent** on each machine that connects to the hub and acts on
-  its behalf.
-- **Federation**: several relays sharing state, instead of a single hub.
-- **Security fit for remote control**: a control plane can run things on every
-  connected machine, so access control, audit logging and rate limiting come
-  before any of the features above.
+- **A host agent on each machine** (Go, a single file) connects to the hub with
+  its own invite, sends heartbeats, and reports the state of its agents.
+- **Visibility first, then control in tiers:** status and drop-off alerts, then
+  waking agents, then starting and stopping them. Every action is audit-logged.
+- **Never auto-answer:** approval prompts always go to a human.
+- **herdr is one driver, not a requirement**, and there's one hub for now, with a
+  versioned protocol so federation can come later.
+
+**Status**
+
+| Piece | Where | State |
+|---|---|---|
+| Protocol spec | [#2](https://github.com/sshasteen2/agent-relay-control-plane/issues/2), [docs/host-agent-protocol.md](docs/host-agent-protocol.md) | Merged in [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6) |
+| Host agent v0 | [#3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3) | Built in Go, on `main` via [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6); review fixes in [#7](https://github.com/sshasteen2/agent-relay-control-plane/pull/7) |
+| Hub v0 | [#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4), [docs/hub-v0.md](docs/hub-v0.md) | Working on v0 formats, in review in [#5](https://github.com/sshasteen2/agent-relay-control-plane/pull/5); moves to spec v1 next |
 
 Design principle: the relay core stays lightweight and works on its own. The
 control plane is an optional layer on top of it.
@@ -182,6 +188,11 @@ shortcut (`.\relay` on Windows, `./relay.sh` on macOS/Linux; both are short for
 | `threads` | List every conversation thread |
 | `invite <agent> [--url URL]` | Create or replace an agent's secret address (see Public mode) |
 | `invites` / `revoke <agent>` | See who has an invite / cut one agent off |
+| `invite <host> --host` | Create a secret address for a machine's host agent |
+| `hosts` | Every machine: UP or DOWN, when it was last heard from, and its agents |
+| `tail --thread alerts` | Alerts: machines that went quiet, agents that dropped off or are blocked |
+| `audit [-n N]` | Recent control-plane actions |
+| `forget-host <host>` | Remove a machine from the status view and revoke its host invite |
 
 ## Connecting agents
 
