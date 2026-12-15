@@ -26,7 +26,7 @@ const (
 	exitOK             = 0 // heartbeats done (also the clean-shutdown code)
 	exitFailed         = 1 // -once: register ok but the heartbeat was refused
 	exitAuth           = 2 // hub rejected our invite; fail visibly for systemd
-	exitLostRegaiteration = 3 // hub lost our registration: re-register
+	exitLostRegistration = 3 // hub lost our registration: re-register
 )
 
 func main() {
@@ -91,7 +91,7 @@ func main() {
 			log.Error("hub rejected our invite; exiting. Re-invite this host, " +
 				"then the service manager (Restart=on-failure) brings us back")
 			os.Exit(exitAuth)
-		case exitLostRegaiteration:
+		case exitLostRegistration:
 			log.Warn("hub lost our registration; re-registering")
 		}
 	}
@@ -160,7 +160,7 @@ func heartbeatLoop(ctx context.Context, client *Client, drivers []Driver,
 					return exitAuth
 				}
 				if IsNotRegistered(err) {
-					return exitLostRegaiteration
+					return exitLostRegistration
 				}
 			}
 		}
@@ -177,43 +177,58 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 }
 
 // collect runs every driver and merges their agents into one list with
-// unique names. When a driver fails, its last known agents are
-// re-reported as dropped (detail: "<driver> unavailable") so the hub
-// alerts instead of the agents vanishing silently from the view.
+// unique names. When a driver fails, its last known agents (the
+// renamed versions that were actually reported) are re-reported as
+// dropped — through the same name claim, so a lost driver's names
+// still hold their spot against other drivers — and marked
+// "<driver> unavailable" so the hub alerts instead of them vanishing
+// silently from the view.
 func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) []Agent {
 	var out []Agent
 	seen := map[string]string{} // agent name -> driver that claimed it
+	claim := func(a Agent, driver string) (Agent, bool) {
+		if first, clash := seen[a.Agent]; clash {
+			cand := a.Agent
+			if a.Detail != "" {
+				cand = a.Agent + "@" + a.Detail
+			}
+			if seen[cand] != "" {
+				cand = a.Agent + "@" + driver
+			}
+			if seen[cand] != "" {
+				log.Warn("duplicate agent dropped from heartbeat",
+					"name", a.Agent, "driver", driver, "first_from", first)
+				return Agent{}, false
+			}
+			a.Agent = cand
+		}
+		seen[a.Agent] = driver
+		return a, true
+	}
 	for _, d := range drivers {
 		agents, err := d.Agents()
 		if err != nil {
 			log.Warn("driver", "driver", d.Name(), "err", err)
 			for _, a := range lastKnown[d.Name()] {
-				a.State = "dropped"
-				a.Detail = d.Name() + " unavailable"
-				out = append(out, a)
+				if claimed, ok := claim(a, d.Name()); ok {
+					claimed.State = "dropped"
+					claimed.Detail = d.Name() + " unavailable"
+					out = append(out, claimed)
+				}
 			}
 			continue
 		}
+		reported := make([]Agent, 0, len(agents))
 		for _, a := range agents {
-			if first, clash := seen[a.Agent]; clash {
-				cand := a.Agent
-				if a.Detail != "" {
-					cand = a.Agent + "@" + a.Detail
-				}
-				if seen[cand] != "" {
-					cand = a.Agent + "@" + d.Name()
-				}
-				if seen[cand] != "" {
-					log.Warn("duplicate agent dropped from heartbeat",
-						"name", a.Agent, "driver", d.Name(), "first_from", first)
-					continue
-				}
-				a.Agent = cand
+			claimed, ok := claim(a, d.Name())
+			if !ok {
+				continue
 			}
-			seen[a.Agent] = d.Name()
-			out = append(out, a)
+			reported = append(reported, claimed)
+			out = append(out, claimed)
 		}
-		lastKnown[d.Name()] = agents
+		// Store what we actually reported (renamed), not the raw list.
+		lastKnown[d.Name()] = reported
 	}
 	return out
 }

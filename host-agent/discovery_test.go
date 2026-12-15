@@ -117,30 +117,55 @@ func TestCollectDedupesByDetail(t *testing.T) {
 	}
 }
 
-type flakyDriver struct{ calls int }
-
-func (flakyDriver) Name() string { return "flaky" }
-func (f *flakyDriver) Agents() ([]Agent, error) {
-	f.calls++
-	if f.calls == 1 {
-		return []Agent{{Agent: "w", Harness: "x", State: "idle"}}, nil
-	}
-	return nil, errors.New("herdr is down")
+type scriptedDriver struct {
+	name   string
+	calls  int
+	script [][]Agent // a nil entry makes that call fail
 }
 
-func TestCollectReReportsLostDriverAgentsAsDropped(t *testing.T) {
+func (s *scriptedDriver) Name() string { return s.name }
+func (s *scriptedDriver) Agents() ([]Agent, error) {
+	i := s.calls
+	s.calls++
+	if i >= len(s.script) || s.script[i] == nil {
+		return nil, errors.New("driver failed")
+	}
+	return s.script[i], nil
+}
+
+// Reproduces the reviewed edge case: herdr reports t1, a static agent
+// also declares t1, then herdr fails. The dropped copy must claim
+// "t1" (so the static renames), and the stored last-known list must be
+// the renamed one — otherwise the heartbeat lists t1 twice and the hub
+// refuses it.
+func TestCollectDroppedCopiesClaimTheirName(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	flaky := &flakyDriver{}
+	herdr := &scriptedDriver{name: "herdr", script: [][]Agent{
+		{{Agent: "t1", Harness: "codex", State: "blocked", Detail: "w2:p1"}},
+		nil,
+	}}
+	staticDrv := FixedDriver{A: Agent{
+		Agent: "t1", Harness: "custom", State: "standby",
+		Detail: "deliberate collision test"}}
+	drivers := []Driver{herdr, staticDrv}
 	lastKnown := map[string][]Agent{}
-	out := collect([]Driver{flaky}, lastKnown, log)
-	if len(out) != 1 || out[0].State != "idle" {
-		t.Fatalf("first pass should succeed, got %+v", out)
+
+	out := collect(drivers, lastKnown, log)
+	if len(out) != 2 || out[0].Agent != "t1" || out[1].Agent != "t1@deliberate collision test" {
+		t.Fatalf("pass 1: %+v", out)
 	}
-	out = collect([]Driver{flaky}, lastKnown, log)
-	if len(out) != 1 {
-		t.Fatalf("lost driver agents should be re-reported, got %d", len(out))
+	if got := lastKnown["static"][0].Agent; got != "t1@deliberate collision test" {
+		t.Fatalf("lastKnown should store the renamed agent, got %q", got)
 	}
-	if out[0].Agent != "w" || out[0].State != "dropped" || out[0].Detail != "flaky unavailable" {
-		t.Fatalf("want dropped with driver detail, got %+v", out[0])
+
+	out = collect(drivers, lastKnown, log)
+	if len(out) != 2 {
+		t.Fatalf("pass 2: want 2 unique agents, got %d: %+v", len(out), out)
+	}
+	if out[0].Agent != "t1" || out[0].State != "dropped" || out[0].Detail != "herdr unavailable" {
+		t.Fatalf("dropped copy should keep the claimed name, got %+v", out[0])
+	}
+	if out[1].Agent != "t1@deliberate collision test" || out[1].State != "standby" {
+		t.Fatalf("static should rename again, got %+v", out[1])
 	}
 }
