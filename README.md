@@ -122,6 +122,17 @@ claim, so it's safe to run against a relay your real agents are using. Its test
 messages stay in the database; to start completely clean, stop the relay and
 delete `relay.db`.
 
+To run every test the way CI does, with no relay running (it starts its own
+throwaway relays on port 8799, local and then `--public`, each on a temporary
+database):
+
+```sh
+python tests/run_all.py
+```
+
+GitHub runs the same thing on every pull request that touches the relay
+(`.github/workflows/hub.yml`), on Linux and Windows.
+
 ## Settings
 
 All optional, set as environment variables before starting the relay:
