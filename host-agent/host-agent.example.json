@@ -6,6 +6,6 @@
   "herdr_bin": "herdr",
   "herdr_session": "",
   "static_agents": [
-    { "agent": "grok-bot", "harness": "grok", "state": "unknown", "detail": "cloud app; no local driver" }
+    { "agent": "nightly-indexer", "harness": "custom", "state": "unknown", "detail": "scheduled cloud job; no local driver" }
   ]
 }

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Agent states the hub accepts (docs/host-agent-protocol.md §4, seven
@@ -44,6 +46,30 @@ func BuildDrivers(cfg Config) []Driver {
 	return out
 }
 
+// ValidateStaticAgents catches bad static declarations at startup,
+// before they ever reach the hub: an empty agent name, a duplicate, or
+// two statics claiming the same name all get the whole heartbeat
+// refused, so fail fast here instead.
+func ValidateStaticAgents(cfg Config) error {
+	seen := map[string]bool{}
+	for _, sa := range cfg.StaticAgents {
+		if strings.TrimSpace(sa.Agent) == "" {
+			return errStatic("every static agent needs a name")
+		}
+		if seen[sa.Agent] {
+			return errStatic("static agent " + sa.Agent + " is listed twice")
+		}
+		seen[sa.Agent] = true
+	}
+	return nil
+}
+
+type staticError struct{ msg string }
+
+func (e *staticError) Error() string { return e.msg }
+
+func errStatic(msg string) error { return &staticError{msg: msg} }
+
 func normalizeState(s string) string {
 	if hubStates[s] {
 		return s
@@ -68,7 +94,10 @@ func (h *HerdrDriver) Agents() ([]Agent, error) {
 		args = append(args, "--session", h.Session)
 	}
 	args = append(args, "agent", "list")
-	out, err := exec.Command(h.Bin, args...).Output()
+	// A hung herdr call must never stall heartbeats or shutdown.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, h.Bin, args...).Output()
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +133,12 @@ func parseHerdrAgents(data []byte) ([]Agent, error) {
 	for _, a := range l.Result.Agents {
 		name := a.Name
 		if name == "" {
+			// Two unnamed panes of the same harness would otherwise
+			// collide; the pane id makes the name unique.
 			name = a.Agent
+			if a.PaneID != "" {
+				name = a.Agent + "@" + a.PaneID
+			}
 		}
 		agents = append(agents, Agent{
 			Agent:   name,

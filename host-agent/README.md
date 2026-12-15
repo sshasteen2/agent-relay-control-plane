@@ -7,7 +7,8 @@ commands and accepts none — v0 is view-only, per
 [`docs/decisions.md`](../docs/decisions.md).
 
 Contract: [`docs/host-agent-protocol.md`](../docs/host-agent-protocol.md).
-Message shapes here follow that spec's §3/§4.
+Message shapes follow the hub's v0 contract (PR #5) until the v1
+cutover; the spec is the target both sides converge on.
 
 ## Build
 
