@@ -6,3 +6,6 @@ brief.md
 .Rhistory
 host-agent/relay-host
 host-agent/relay-host.exe
+
+# Local test secrets (never commit invite tokens)
+*.secret
