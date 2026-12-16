@@ -1,9 +1,11 @@
-"""Control plane, hub side (v0): hosts, heartbeats, status, drop-off alerts, audit log.
+"""Control plane, hub side: hosts, heartbeats, status, drop-off alerts, audit log.
 
-PROVISIONAL: message shapes here are placeholders until the hub <-> host agent
-spec (docs/host-agent-protocol.md, issue #2) settles. Everything is kept in this
-module, separate from the relay core, so it can change without touching the
-core. v0 is visibility only: the hub records what host agents report and alerts
+Speaks protocol v1 (docs/host-agent-protocol.md) and still accepts v0, so host
+agents can upgrade one at a time (spec section 8). Each reply mirrors the
+request's `v`: a v0 caller gets v0 fields and flat string errors, a v1 caller
+gets v1 fields and structured errors. Everything is kept in this module,
+separate from the relay core, so it can change without touching the core. The
+hub is visibility only so far: it records what host agents report and alerts
 the human; it sends no commands.
 
 A host agent connects with its own host invite (relay invite <host-name> --host),
@@ -13,21 +15,50 @@ RELAY_HOST_STALE_SECONDS is marked down and the human is alerted.
 """
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 
-from .core import NAME_RE, RelayError, _db, _rows, now, revoke_invite
+from .core import HUMAN, NAME_RE, RelayError, _db, _rows, list_agents, now, revoke_invite
 
-PROTOCOL_VERSION = 0  # provisional; the spec will define the real envelope
+PROTOCOL_VERSION = 1           # the newest version this hub speaks
+SUPPORTED_VERSIONS = (0, 1)    # v0 stays until no v0 host agents are left (#13)
 HEARTBEAT_EVERY = int(os.environ.get("RELAY_HEARTBEAT_SECONDS", "30"))
 STALE_SECONDS = int(os.environ.get("RELAY_HOST_STALE_SECONDS", "90"))
 ALERT_THREAD = "alerts"
 ALERT_SENDER = "relay"
 
-# Agent states a host agent may report (provisional; herdr's are a subset).
+# Agent states a host agent may report (spec section 4).
 AGENT_STATES = ("working", "standby", "blocked", "idle", "done", "dropped", "unknown")
-# Action tiers from #1, lowest to highest authority. Only "view" exists in v0.
-TIERS = ("view", "prompt", "wake", "spawn", "stop")
+# Authority tiers (spec section 5). Only tier 1 is used until commands exist.
+TIERS = {1: "view", 2: "interact", 3: "lifecycle", 4: "human-only"}
+# Audit rows written before v1 used names; they're mapped when read, never
+# rewritten, because the audit log is append-only.
+_OLD_TIER_NAMES = {"view": 1, "prompt": 2, "wake": 2, "spawn": 3, "stop": 3}
+LIST_LIMIT, ITEM_LIMIT = 50, 80  # caps for drivers / actions lists
+
+
+class HostError(RelayError):
+    """A refused host call, with a spec error code (section 8) and HTTP status."""
+
+    def __init__(self, code: str, message: str, status: int = 400, **extra):
+        super().__init__(message)
+        self.code, self.status, self.extra = code, status, extra
+
+
+def error_status(e: RelayError) -> int:
+    return e.status if isinstance(e, HostError) else 400
+
+
+def error_body(e: RelayError, v) -> dict:
+    """v0 callers get the flat string they already parse; everyone else
+    (v1, or a version this hub doesn't speak) gets the structured form."""
+    if type(v) is int and v == 0:
+        return {"error": str(e)}
+    code = e.code if isinstance(e, HostError) else "bad_request"
+    extra = e.extra if isinstance(e, HostError) else {}
+    return {"error": {"code": code, "message": str(e), **extra}}
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS hosts (
@@ -41,12 +72,73 @@ CREATE TABLE IF NOT EXISTS host_invites (
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, actor TEXT, action TEXT,
     tier TEXT, target TEXT, result TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS schema_versions (
+    component TEXT PRIMARY KEY, version INTEGER);
 """
+
+# The hub's default tier ceiling for hosts whose own ceiling is unset (NULL).
+# Kept out of the stored rows on purpose, so changing it later needs no data
+# migration. The human raises it per host (relay invite --host) once commands
+# exist; it is never derived from the actions a host advertises (#13).
+DEFAULT_TIER_CEILING = 1
+
+# Hub schema migrations, applied in order. Rules, so an older hub can still run
+# on a migrated database (rollback = run the previous version):
+#  - additive only: new tables, or new nullable columns;
+#  - never add a column to a table an older hub inserts into without naming
+#    its columns. host_agents is one (INSERT INTO host_agents VALUES (...)),
+#    so per-agent additions go in host_agent_meta instead.
+MIGRATIONS = {
+    1: [  # spec v1 (#13)
+        ("hosts", "drivers", "TEXT"),          # JSON list
+        ("hosts", "actions", "TEXT"),          # JSON list
+        ("hosts", "tier_ceiling", "INTEGER"),  # NULL = DEFAULT_TIER_CEILING
+        ("audit_log", "actor_class", "TEXT"),  # human / agent / host / hub
+        # updated_at is the heartbeat that wrote the row; a row counts only
+        # while it matches host_agents.updated_at, so rows from before a
+        # rollback are ignored, even for agents the older hub kept.
+        """CREATE TABLE IF NOT EXISTS host_agent_meta (
+               host TEXT, agent TEXT, since TEXT, accepts_mid_turn_input INTEGER,
+               updated_at TEXT, PRIMARY KEY (host, agent))""",
+    ],
+}
+SCHEMA_VERSION = max(MIGRATIONS)
+
+
+def _version(con) -> int:
+    row = con.execute("SELECT version FROM schema_versions WHERE component='hub'").fetchone()
+    return row[0] if row else 0
+
+
+def migrate(con) -> int:
+    """Bring the hub's tables up to SCHEMA_VERSION. Safe to run any number of
+    times, and from several processes at once. Returns the version reached."""
+    if _version(con) >= SCHEMA_VERSION:
+        return _version(con)
+    con.execute("BEGIN IMMEDIATE")  # one migrator at a time; others wait, then see it done
+    try:
+        current = _version(con)
+        for version in range(current + 1, SCHEMA_VERSION + 1):
+            for step in MIGRATIONS[version]:
+                if isinstance(step, str):
+                    con.execute(step)
+                    continue
+                table, column, kind = step
+                have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+                if column not in have:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+            con.execute("INSERT OR REPLACE INTO schema_versions VALUES ('hub', ?)", (version,))
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return _version(con)
 
 
 def _con():
     con = _db()
     con.executescript(SCHEMA)
+    migrate(con)  # one cheap version read when already up to date
     return con
 
 
@@ -55,20 +147,61 @@ def _parse(ts: str) -> datetime:
 
 
 def _check_version(v) -> None:
-    if v != PROTOCOL_VERSION:
-        raise RelayError(f"Unsupported protocol version {v!r}; this hub speaks "
-                         f"v{PROTOCOL_VERSION}.")
+    if type(v) is not int or v not in SUPPORTED_VERSIONS:
+        raise HostError("unsupported_version",
+                        f"Unsupported protocol version {v!r}; this hub speaks "
+                        f"{', '.join(f'v{n}' for n in SUPPORTED_VERSIONS)}.",
+                        versions=list(SUPPORTED_VERSIONS))
+
+
+def _str_list(value, field: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        raise HostError("bad_request", f"{field} must be a list of strings.")
+    if len(value) > LIST_LIMIT:
+        raise HostError("bad_request", f"{field} may list at most {LIST_LIMIT} entries.")
+    return [x[:ITEM_LIMIT] for x in value]
+
+
+def _json_list(text):
+    return json.loads(text) if text else None
 
 
 # ---------------------------------------------------------------- audit
 
-def audit(con, actor: str, action: str, tier: str = "view", target: str = "",
+def _tier(value) -> int | str:
+    """An audit row's tier as a number, whether it was written as one or as a
+    pre-v1 name. Anything unrecognised is returned as stored."""
+    if isinstance(value, int) or (isinstance(value, str) and value.isdigit()):
+        return int(value)
+    return _OLD_TIER_NAMES.get(value, value)
+
+
+def _actor_class(con, actor: str) -> str | None:
+    """Which kind of identity acted (#8): human, hub, host or agent. None when
+    the caller couldn't be identified at all."""
+    if actor == HUMAN:
+        return "human"
+    if actor in ("hub", ALERT_SENDER):
+        return "hub"
+    if actor == "unverified":
+        return None
+    if con.execute("SELECT 1 FROM host_invites WHERE name=? UNION "
+                   "SELECT 1 FROM hosts WHERE name=?", (actor, actor)).fetchone():
+        return "host"
+    return "agent"
+
+
+def audit(con, actor: str, action: str, tier: int = 1, target: str = "",
           result: str = "ok", detail: str = "") -> None:
     """Record one action. Every control verb will go through here."""
     if tier not in TIERS:
-        raise RelayError(f"tier must be one of {TIERS}")
-    con.execute("INSERT INTO audit_log (at, actor, action, tier, target, result, detail) "
-                "VALUES (?,?,?,?,?,?,?)", (now(), actor, action, tier, target, result, detail))
+        raise RelayError(f"tier must be one of {sorted(TIERS)}")
+    con.execute("INSERT INTO audit_log (at, actor, actor_class, action, tier, target, "
+                "result, detail) VALUES (?,?,?,?,?,?,?,?)",
+                (now(), actor, _actor_class(con, actor), action, str(tier), target,
+                 result, detail))
 
 
 def audit_refusal(actor: str | None, action: str, target: str, reason: str) -> None:
@@ -82,6 +215,8 @@ def list_audit(limit: int = 50) -> list[dict]:
     with _con() as con:
         rows = _rows(con.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
                                  (max(1, min(limit, 1000)),)))
+    for r in rows:
+        r["tier"] = _tier(r["tier"])
     return rows[::-1]
 
 
@@ -118,81 +253,130 @@ def is_host_invite(host: str) -> bool:
 
 # ---------------------------------------------------------------- host agent calls
 
-def host_register(host: str, platform: str = "", agent_version: str = "",
-                  v: int = PROTOCOL_VERSION) -> dict:
-    """A host agent announces itself. Safe to call again after a restart."""
+def host_register(host: str, platform: str = "", agent_version: str = "", v: int = 0,
+                  name: str = "", os: str = "", host_agent: str = "",
+                  drivers: list | None = None, actions: list | None = None) -> dict:
+    """A host agent announces itself. Safe to call again after a restart.
+
+    v1: {"v": 1, "name", "os", "host_agent", "drivers": [...], "actions": [...]}
+    v0: {"v": 0, "platform", "agent_version"}
+    """
     _check_version(v)
     if not NAME_RE.match(host):
-        raise RelayError("Host name must be 1-40 letters, digits, '_', '.', '-'.")
+        raise HostError("bad_request",
+                        "Host name must be 1-40 letters, digits, '_', '.', '-'.")
     if not is_host_invite(host):
-        raise RelayError(f"'{host}' has an agent invite, not a host invite. The human "
-                         f"creates host invites with: relay invite {host} --host")
+        raise HostError("unauthorized",
+                        f"'{host}' has an agent invite, not a host invite. The human "
+                        f"creates host invites with: relay invite {host} --host", 403)
+    if v >= 1:
+        if not name:
+            raise HostError("bad_request", "v1 host_register needs 'name'.")
+        if name != host:
+            raise HostError("unauthorized",
+                            f"This invite belongs to host '{host}', not '{name}'.", 403)
+        platform, agent_version = os, host_agent
+        drivers_json = json.dumps(_str_list(drivers, "drivers"))
+        actions_json = json.dumps(_str_list(actions, "actions"))
+    else:  # a v0 host agent advertises neither; don't keep a newer one's lists
+        drivers_json = actions_json = None
     with _con() as con:
         old = con.execute("SELECT status FROM hosts WHERE name=?", (host,)).fetchone()
         con.execute(
-            """INSERT INTO hosts (name, platform, agent_version, registered_at, last_seen, status)
-               VALUES (?,?,?,?,?, 'up')
+            """INSERT INTO hosts (name, platform, agent_version, registered_at, last_seen,
+                                  status, drivers, actions)
+               VALUES (?,?,?,?,?, 'up', ?,?)
                ON CONFLICT(name) DO UPDATE SET platform=excluded.platform,
                agent_version=excluded.agent_version, last_seen=excluded.last_seen,
-               status='up'""",
-            (host, platform, agent_version, now(), now()))
+               status='up', drivers=excluded.drivers, actions=excluded.actions""",
+            (host, platform, agent_version, now(), now(), drivers_json, actions_json))
+        ceiling = con.execute("SELECT tier_ceiling FROM hosts WHERE name=?",
+                              (host,)).fetchone()[0]
         audit(con, host, "host_register", target=host,
-              detail=f"platform={platform} agent_version={agent_version}")
+              detail=f"v={v} platform={platform} agent_version={agent_version}"
+                     + (f" drivers={drivers_json} actions={actions_json}" if v >= 1 else ""))
         if old and old["status"] == "down":
             _alert(con, f"Host '{host}' is back (re-registered).")
-    return {"v": PROTOCOL_VERSION, "registered": host,
-            "heartbeat_every_seconds": HEARTBEAT_EVERY,
-            "stale_after_seconds": STALE_SECONDS}
+    reply = {"v": v, "registered": host,
+             "heartbeat_every_seconds": HEARTBEAT_EVERY,
+             "stale_after_seconds": STALE_SECONDS}
+    if v >= 1:
+        reply["tier_ceiling"] = ceiling if ceiling is not None else DEFAULT_TIER_CEILING
+        reply["versions"] = list(SUPPORTED_VERSIONS)
+    return reply
 
 
-def host_heartbeat(host: str, agents: list | None = None,
-                   v: int = PROTOCOL_VERSION) -> dict:
+def host_heartbeat(host: str, agents: list | None = None, v: int = 0) -> dict:
     """Report that the host is alive and the state of each agent on it.
 
     agents: [{"agent": "claude-code", "harness": "claude-code",
-              "state": "working", "detail": "optional text"}, ...]
+              "state": "working", "detail": "optional text",
+              "accepts_mid_turn_input": true}, ...]   (last field optional)
     The list replaces the previous one: an agent left out is no longer on the host.
+    The hub keeps each agent's `since` itself, from its own clock (spec section 4).
     """
     _check_version(v)
     agents = agents or []
     if not isinstance(agents, list):
-        raise RelayError("agents must be a list of objects.")
+        raise HostError("bad_request", "agents must be a list of objects.")
     clean, seen = [], set()
     for a in agents:
         if not isinstance(a, dict) or not a.get("agent"):
-            raise RelayError('Each agent needs at least {"agent": "<name>", "state": "..."}.')
+            raise HostError("bad_request",
+                            'Each agent needs at least {"agent": "<name>", "state": "..."}.')
         state = a.get("state", "unknown")
         if state not in AGENT_STATES:
-            raise RelayError(f"state must be one of {AGENT_STATES}, got {state!r}.")
+            raise HostError("bad_request",
+                            f"state must be one of {AGENT_STATES}, got {state!r}.")
         name = str(a["agent"])[:80]
         if name in seen:
-            raise RelayError(f"Agent '{name}' is listed twice in one heartbeat. "
-                             "Report each agent once.")
+            raise HostError("bad_request", f"Agent '{name}' is listed twice in one "
+                                           "heartbeat. Report each agent once.")
         seen.add(name)
+        mid_turn = a.get("accepts_mid_turn_input")
+        if mid_turn is not None and not isinstance(mid_turn, bool):
+            raise HostError("bad_request", "accepts_mid_turn_input must be true or false.")
         clean.append((name, str(a.get("harness", ""))[:80], state,
-                      str(a.get("detail", ""))[:500]))
+                      str(a.get("detail", ""))[:500], mid_turn))
 
     with _con() as con:
         row = con.execute("SELECT status FROM hosts WHERE name=?", (host,)).fetchone()
         if row is None:
-            raise RelayError(f"Host '{host}' is not registered. Call host_register first.")
+            # "not registered" is what v0 host agents match on to re-register.
+            raise HostError("unknown_host",
+                            f"Host '{host}' is not registered. Call host_register first.")
         if row["status"] == "down":
             _alert(con, f"Host '{host}' is back (heartbeat resumed).")
-        con.execute("UPDATE hosts SET last_seen=?, status='up' WHERE name=?", (now(), host))
+        ts = now()
+        con.execute("UPDATE hosts SET last_seen=?, status='up' WHERE name=?", (ts, host))
 
-        before = {r["agent"]: r["state"] for r in con.execute(
-            "SELECT agent, state FROM host_agents WHERE host=?", (host,))}
-        for name, harness, state, _ in clean:
-            if state == "dropped" and before.get(name) != "dropped":
+        before = {r["agent"]: (r["state"], r["since"]) for r in con.execute(
+            "SELECT a.agent, a.state, m.since FROM host_agents a LEFT JOIN host_agent_meta m "
+            "ON m.host = a.host AND m.agent = a.agent AND m.updated_at = a.updated_at "
+            "WHERE a.host=?", (host,))}
+        for name, harness, state, _, _ in clean:
+            old_state = before.get(name, (None, None))[0]
+            if state == "dropped" and old_state != "dropped":
                 _alert(con, f"Agent '{name}' ({harness or 'unknown harness'}) on host "
                             f"'{host}' dropped off.")
-            if state == "blocked" and before.get(name) != "blocked":
+            if state == "blocked" and old_state != "blocked":
                 _alert(con, f"Agent '{name}' on host '{host}' is blocked and may need you.")
         con.execute("DELETE FROM host_agents WHERE host=?", (host,))
         con.executemany("INSERT INTO host_agents VALUES (?,?,?,?,?,?)",
-                        [(host, n, h, s, d, now()) for n, h, s, d in clean])
-    return {"v": PROTOCOL_VERSION, "ok": True,
-            "next_heartbeat_in_seconds": HEARTBEAT_EVERY}
+                        [(host, n, h, s, d, ts) for n, h, s, d, _ in clean])
+
+        # since: carried over while the state holds, else now. A missing or
+        # stale meta row (no since) restarts the clock at this heartbeat.
+        def since(name, state):
+            old_state, old_since = before.get(name, (None, None))
+            return old_since if old_state == state and old_since else ts
+        con.execute("DELETE FROM host_agent_meta WHERE host=?", (host,))
+        con.executemany(
+            "INSERT INTO host_agent_meta (host, agent, since, accepts_mid_turn_input, "
+            "updated_at) VALUES (?,?,?,?,?)",
+            [(host, n, since(n, s), None if m is None else int(m), ts)
+             for n, _, s, _, m in clean])
+    return {"v": v, "ok": True, "next_heartbeat_in_seconds": HEARTBEAT_EVERY}
 
 
 # ---------------------------------------------------------------- hub side
@@ -234,10 +418,45 @@ def list_hosts() -> list[dict]:
     with _con() as con:
         hosts = _rows(con.execute("SELECT * FROM hosts ORDER BY name"))
         for h in hosts:
+            h["drivers"], h["actions"] = _json_list(h["drivers"]), _json_list(h["actions"])
+            if h["tier_ceiling"] is None:
+                h["tier_ceiling"] = DEFAULT_TIER_CEILING
+            # Meta counts only when it was written by the same heartbeat as the
+            # host_agents row, so anything from before a rollback is ignored.
             h["agents"] = _rows(con.execute(
-                "SELECT agent, harness, state, detail, updated_at FROM host_agents "
-                "WHERE host=? ORDER BY agent", (h["name"],)))
+                "SELECT a.agent, a.harness, a.state, a.detail, a.updated_at, m.since, "
+                "m.accepts_mid_turn_input FROM host_agents a LEFT JOIN host_agent_meta m "
+                "ON m.host = a.host AND m.agent = a.agent AND m.updated_at = a.updated_at "
+                "WHERE a.host=? ORDER BY a.agent",
+                (h["name"],)))
+            for a in h["agents"]:
+                a["source"] = "host"
+                if a["accepts_mid_turn_input"] is not None:
+                    a["accepts_mid_turn_input"] = bool(a["accepts_mid_turn_input"])
     return hosts
+
+
+def list_status() -> list[dict]:
+    """The unified status view (spec section 4): every agent the hub knows of,
+    one row each. source "host" rows come from a host agent's heartbeat; source
+    "direct" rows are agents connected to the relay themselves (cloud apps like
+    Grok Bot), whose state is known only as standby or unknown."""
+    rows = []
+    for h in list_hosts():
+        for a in h["agents"]:
+            rows.append({"agent": a["agent"], "source": "host", "host": h["name"],
+                         "host_status": h["status"], "harness": a["harness"],
+                         "state": a["state"], "since": a["since"], "detail": a["detail"],
+                         "accepts_mid_turn_input": a["accepts_mid_turn_input"],
+                         "last_seen": h["last_seen"]})
+    for a in list_agents():
+        standby = a.get("on_standby_since")
+        rows.append({"agent": a["name"], "source": "direct", "host": None,
+                     "host_status": None, "harness": a["harness"],
+                     "state": "standby" if standby else "unknown", "since": standby,
+                     "detail": a["role"] or "", "accepts_mid_turn_input": None,
+                     "last_seen": a["last_seen"]})
+    return rows
 
 
 def forget_host(host: str) -> bool:
@@ -247,6 +466,7 @@ def forget_host(host: str) -> bool:
     with _con() as con:
         gone = con.execute("DELETE FROM hosts WHERE name=?", (host,)).rowcount > 0
         con.execute("DELETE FROM host_agents WHERE host=?", (host,))
+        con.execute("DELETE FROM host_agent_meta WHERE host=?", (host,))
         was_host = con.execute("DELETE FROM host_invites WHERE name=?",
                                (host,)).rowcount > 0
         if gone or was_host:

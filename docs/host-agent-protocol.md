@@ -1,8 +1,8 @@
 # Hub ↔ host agent protocol (draft of protocol v1)
 
-**Status:** approved in #6 as the v1 target. The hub (#5) and host
-agent (#7) are merged and speak the v0 shapes; both cut over to v1 in
-small follow-up PRs.
+**Status:** approved in #6 as the v1 target; cutover plan in #13. The
+hub speaks v1 and still accepts v0. The host agent (#7) speaks v0 and
+moves to v1 next.
 
 This is the contract between the hub and the host agent. It is
 language-agnostic on purpose: the hub is Python, the host agent is Go,
@@ -73,8 +73,12 @@ transport.
 // reply (the hub sets the cadence)
 { "v": 1, "registered": "desktop", "tier_ceiling": 3,
   "heartbeat_every_seconds": 30, "stale_after_seconds": 90,
-  "versions": [1] }
+  "versions": [0, 1] }
 ```
+
+`versions` lists every protocol version the hub speaks, so a host agent
+can tell what it may fall back to. During the v0 → v1 cutover that is
+`[0, 1]`; it becomes `[1]` once the hub drops v0.
 
 Registration is idempotent:
 the invite identity maps to a stable `host_id`, so reconnects and full
@@ -87,7 +91,11 @@ A `name` that doesn't match the invite identity is refused with
 `unauthorized` and audited — the hub knows the host by its invite.
 `tier_ceiling` caps the command tiers (1–3) the hub will deliver to
 this host; tier 4 (`agent.answer`) is gated by the issuer — only human
-identities issue it — not by the ceiling.
+identities issue it — not by the ceiling. The ceiling is the human's
+authorization choice (default 1, view), never derived from the
+`actions` the host advertises: actions say what a host *can* do, the
+ceiling what the hub *will* deliver, and the hub declines early on
+either.
 
 `host_heartbeat` doubles as the heartbeat; a host that stops reporting
 goes stale on the hub's side (drop-off alerts), and its queued commands
@@ -122,9 +130,10 @@ two halves of the project.
   `accepts_mid_turn_input` (bool), per `docs/harness-capabilities.md`.
 - Hosts don't report `since`; the hub computes it per state transition
   from its own receive time.
-- Agents that connect to the hub directly (cloud apps like Grok Bot)
-  never appear in a heartbeat; the hub marks their entries
-  `source: "direct"` and keeps them in the same unified view.
+- Every entry in the hub's unified status view says where it came
+  from: `source: "host"` for agents a host agent reports, and
+  `source: "direct"` for agents that connect to the hub themselves
+  (cloud apps like Grok Bot), which never appear in a heartbeat.
 - All timestamps the hub records are UTC ISO-8601. The hub orders by
   its own receive time, never by host clocks — they skew and lie.
 
@@ -231,9 +240,18 @@ When an actuator reports `blocked`, the host agent escalates:
   agent tool error shapes are unchanged in v1 — widening structured
   errors to them is a separate later change. Codes are few and stable:
   `unauthorized`, `unknown_host`, `unsupported_action`, `bad_request`,
-  `stale_escalation`, `rate_limited`. The hub may throttle any
-  identity; limits themselves are hub policy, but the code is reserved
-  now.
+  `unsupported_version`, `stale_escalation`, `rate_limited`. The hub
+  may throttle any identity; limits themselves are hub policy, but the
+  code is reserved now.
+- A request whose `v` the hub doesn't speak is refused with
+  `unsupported_version`, and the error also carries the hub's
+  `versions`, so a newer host agent learns what to fall back to
+  without a second call:
+  `{"error": {"code": "unsupported_version", "message": "...", "versions": [0, 1]}}`.
+- `unauthorized` is sent with HTTP 401 for a missing, unknown or
+  revoked invite, and 403 for an invite that is valid but not allowed
+  this call (an agent invite on a host call, or a `name` that isn't
+  the invite's). A host agent treats both as final.
 
 ## 9. Audit
 

@@ -173,21 +173,24 @@ def export_transcript(thread: str = "general") -> dict:
     return core.export_transcript(thread=thread)
 
 
-# ---------------------------------------------------------------- control plane (v0)
-# Host agents only. Provisional until the hub <-> host agent spec settles (#2).
+# ---------------------------------------------------------------- control plane
+# Host agents only. Shapes: docs/host-agent-protocol.md (v1; v0 still accepted).
 
 def _host_only(verified: str | None, host: str) -> str:
     """Host calls need the host's own invite, even on a local-only relay."""
     if not verified:
-        raise core.RelayError("Host agents must connect with their own invite "
-                              "(relay invite <host-name> --host).")
-    return _resolve(verified, host)
+        raise hosts.HostError("unauthorized", "Host agents must connect with their own "
+                              "invite (relay invite <host-name> --host).", 401)
+    if host and host != verified:
+        raise hosts.HostError("unauthorized", f"You are connected as '{verified}' (from "
+                              f"your invite), not '{host}'.", 403)
+    return verified
 
 
 HOST_CALL_PATH = re.compile(r"^/api/(host_[a-z_]+)$")
 
 
-def _host_call(action: str, ctx: Context | None, host: str, fn) -> dict:
+def _host_call(action: str, ctx: Context | None, host: str, v, fn) -> dict:
     """Run a host call as the verified host; refusals are answered and audited."""
     headers = ctx.headers if ctx is not None else None
     verified = headers.get(IDENTITY_HEADER) if headers else None
@@ -195,23 +198,27 @@ def _host_call(action: str, ctx: Context | None, host: str, fn) -> dict:
         return fn(_host_only(verified, host))
     except core.RelayError as e:
         hosts.audit_refusal(verified, action, host or verified or "", str(e))
-        return {"error": str(e)}
+        return hosts.error_body(e, v)
 
 
 @mcp.tool()
-def host_register(ctx: Context, platform: str = "", agent_version: str = "",
-                  v: int = hosts.PROTOCOL_VERSION, host: str = "") -> dict:
-    """For host agents: announce this machine to the hub. Needs the host's own invite."""
-    return _host_call("host_register", ctx, host,
-                      lambda h: hosts.host_register(h, platform, agent_version, v))
+def host_register(ctx: Context, v: int = 0, name: str = "", os: str = "",
+                  host_agent: str = "", drivers: list[str] | None = None,
+                  actions: list[str] | None = None, platform: str = "",
+                  agent_version: str = "", host: str = "") -> dict:
+    """For host agents: announce this machine to the hub. Needs the host's own invite.
+    v1 sends name, os, host_agent, drivers, actions; v0 sends platform, agent_version."""
+    return _host_call("host_register", ctx, host, v, lambda h: hosts.host_register(
+        h, platform, agent_version, v, name, os, host_agent, drivers, actions))
 
 
 @mcp.tool()
 def host_heartbeat(ctx: Context, agents: list[dict] | None = None,
-                   v: int = hosts.PROTOCOL_VERSION, host: str = "") -> dict:
+                   v: int = 0, host: str = "") -> dict:
     """For host agents: report that this machine is alive and the state of each
-    agent on it. agents: [{"agent", "harness", "state", "detail"}]."""
-    return _host_call("host_heartbeat", ctx, host,
+    agent on it. agents: [{"agent", "harness", "state", "detail",
+    "accepts_mid_turn_input"}]."""
+    return _host_call("host_heartbeat", ctx, host, v,
                       lambda h: hosts.host_heartbeat(h, agents, v))
 
 
@@ -221,6 +228,13 @@ def list_hosts() -> list[dict]:
     return hosts.list_hosts()
 
 
+@mcp.tool()
+def list_status() -> list[dict]:
+    """Every agent the hub knows of, one row each: source "host" (reported by a
+    machine's host agent) or "direct" (connected to the relay itself)."""
+    return hosts.list_status()
+
+
 # ---------------------------------------------------------------- REST fallback
 
 REST_TOOLS = {name: getattr(core, name) for name in (
@@ -228,7 +242,7 @@ REST_TOOLS = {name: getattr(core, name) for name in (
     "read_messages", "wait_for_messages", "list_threads", "read_thread", "claim",
     "release", "list_claims", "log_event", "get_digest", "export_transcript")}
 REST_TOOLS.update({name: getattr(hosts, name) for name in (
-    "host_register", "host_heartbeat", "list_hosts")})
+    "host_register", "host_heartbeat", "list_hosts", "list_status")})
 
 
 @mcp.custom_route("/api", methods=["GET"])
@@ -277,8 +291,14 @@ async def api_call(request: Request):
             verified = request.headers.get(IDENTITY_HEADER)
             hosts.audit_refusal(verified, request.path_params["tool"],
                                 args.get("host") or verified or "", str(e))
+            # Host calls answer in the caller's protocol version (spec section 8).
+            return JSONResponse(hosts.error_body(e, args.get("v", 0)),
+                                hosts.error_status(e))
         return JSONResponse({"error": str(e)}, 400)
     except TypeError as e:
+        if request.path_params["tool"].startswith("host_"):
+            return JSONResponse(hosts.error_body(
+                core.RelayError(f"bad arguments: {e}"), args.get("v", 0)), 400)
         return JSONResponse({"error": f"bad arguments: {e}"}, 400)
     if isinstance(result, str):
         return PlainTextResponse(result)
@@ -309,7 +329,7 @@ class IdentityGate:
             agent = core.agent_for_token(match[1])
             if not agent:
                 _audit_gate_refusal(match[2], "unknown or revoked invite URL")
-                return await _deny(send, "Unknown or revoked invite URL.")
+                return await _deny(send, "Unknown or revoked invite URL.", match[2])
             path = match[2]
         else:
             auth = dict(headers).get(b"authorization", b"")
@@ -317,11 +337,11 @@ class IdentityGate:
                 agent = core.agent_for_token(auth[7:].decode("latin-1").strip())
                 if not agent:  # a wrong secret is refused even on a local relay
                     _audit_gate_refusal(path, "unknown or revoked invite token")
-                    return await _deny(send, "Unknown or revoked invite token.")
+                    return await _deny(send, "Unknown or revoked invite token.", path)
         if self.public and not agent:
             _audit_gate_refusal(path, "no invite")
             return await _deny(send, "This relay needs your own invite URL. "
-                                     "Ask the human for one (relay invite <name>).")
+                                     "Ask the human for one (relay invite <name>).", path)
         if agent:
             headers.append((IDENTITY_HEADER.encode(), agent.encode()))
         scope = dict(scope, path=path, raw_path=path.encode(), headers=headers)
@@ -336,11 +356,15 @@ def _audit_gate_refusal(path: str, reason: str) -> None:
         hosts.audit_refusal(None, m[1], "", reason)
 
 
-async def _deny(send, message: str) -> None:
+async def _deny(send, message: str, path: str = "") -> None:
+    # Auth failures on host calls are structured (spec section 8). The gate
+    # can't read the request's `v` yet, but every host agent decides on the
+    # 401 status alone, so v0 clients are unaffected by the body's shape.
+    body = ({"error": {"code": "unauthorized", "message": message}}
+            if HOST_CALL_PATH.match(path) else {"error": message})
     await send({"type": "http.response.start", "status": 401,
                 "headers": [(b"content-type", b"application/json")]})
-    await send({"type": "http.response.body",
-                "body": json.dumps({"error": message}).encode()})
+    await send({"type": "http.response.body", "body": json.dumps(body).encode()})
 
 
 def serve_http(host: str, port: int, public: bool = False) -> None:
