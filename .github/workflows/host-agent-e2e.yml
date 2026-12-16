@@ -69,6 +69,20 @@ jobs:
           RELAY_HUB_URL=http://127.0.0.1:8765 \
           RELAY_HOST_SECRET_FILE=../host.secret \
           ./relay-host -config host-agent-ci.json -once
+      - name: Assert the register spoke v1 (audit detail carries v=1)
+        run: |
+          cd ..
+          python -m agent_relay audit | grep -F "host_register" | grep -F "ci-host" | grep -F "v=1"
+      - name: A name that doesn't match the invite is refused (exit 77)
+        run: |
+          cd ..
+          python -c "import json; cfg = json.load(open('host-agent/host-agent-ci.json')); cfg['name'] = 'not-ci-host'; json.dump(cfg, open('host-agent/host-agent-mismatch.json', 'w'))"
+          cd host-agent
+          set +e
+          RELAY_HOST_SECRET_FILE=../host.secret ./relay-host -config host-agent-mismatch.json -once
+          code=$?
+          set -e
+          test "$code" -eq 77 || { echo "want exit 77 on name mismatch, got $code"; exit 1; }
       - name: Assert the hub sees the host, its declared agent, and the audited registration
         run: |
           cd ..
