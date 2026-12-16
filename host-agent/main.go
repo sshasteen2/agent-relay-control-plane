@@ -64,7 +64,7 @@ func main() {
 	defer stop()
 
 	for {
-		reply, err := registerWithRetry(ctx, client, log)
+		reply, err := registerWithRetry(ctx, client, driverNames(drivers), log)
 		if err != nil {
 			if IsAuthError(err) {
 				log.Error("hub rejected our invite; exiting 77 so the unit stays down. "+
@@ -72,7 +72,7 @@ func main() {
 					"run: systemctl --user restart relay-host", "err", err)
 				os.Exit(exitAuth)
 			}
-			log.Error("shutting down during register", "err", err)
+			log.Error("register failed fatally", "err", err)
 			os.Exit(1)
 		}
 		log.Info("registered",
@@ -99,10 +99,11 @@ func main() {
 	}
 }
 
-func registerWithRetry(ctx context.Context, client *Client, log *slog.Logger) (RegisterReply, error) {
+func registerWithRetry(ctx context.Context, client *Client, drivers []string,
+	log *slog.Logger) (RegisterReply, error) {
 	deadline := time.Now().Add(10 * time.Minute)
 	for {
-		reply, err := client.Register()
+		reply, err := client.Register(drivers)
 		if err == nil {
 			return reply, nil
 		}

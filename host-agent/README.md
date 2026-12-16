@@ -7,8 +7,8 @@ commands and accepts none — v0 is view-only, per
 [`docs/decisions.md`](../docs/decisions.md).
 
 Contract: [`docs/host-agent-protocol.md`](../docs/host-agent-protocol.md).
-Message shapes follow the hub's v0 contract (PR #5) until the v1
-cutover; the spec is the target both sides converge on.
+This build speaks protocol v1; the hub still accepts v0, so
+not-yet-upgraded host agents keep working (spec section 8).
 
 ## Build
 
@@ -75,16 +75,15 @@ environment):
 | 2 | crash or bad flags (Go panic, `flag.Parse`) — restartable |
 | 77 | the hub rejected our invite as revoked or unknown |
 
-Code 77 is sysexits `EX_NOPERM`: restarting can't fix a revoked
+Code 77 is sysexits `EX_NOPERM`: restarting can't fix a rejected
 invite, so `relay-host.service` sets `RestartPreventExitStatus=77` and
-the unit stays down — visibly — until the human re-invites, refreshes
-the secret file, and restarts it. Every other non-zero exit is
-restartable, so a crash comes back on its own. One honest caveat:
-wrong-kind invites (an agent invite used on a host call) refuse with
-exit 1 today; the hub's v1 will send 401/403 for those, which moves
-them to this row. The e2e workflow
-(`.github/workflows/host-agent-e2e.yml`) asserts the 77 path against a
-real hub.
+the unit stays down — visibly — until the human fixes the cause,
+refreshes the secret file, and restarts it. The hub rejects revoked
+and unknown invites with 401, and wrong-kind invites (an agent invite
+used on a host call) with 403 — both exit 77. Every other non-zero
+exit is restartable, so a crash comes back on its own. The e2e
+workflow (`.github/workflows/host-agent-e2e.yml`) asserts the 77 path
+against a real hub.
 
 ## Tests
 
