@@ -76,10 +76,10 @@ jobs:
       - name: A name that doesn't match the invite is refused (exit 77)
         run: |
           cd ..
-          python -c "import json; cfg = json.load(open('host-agent-ci.json')); cfg['name'] = 'not-ci-host'; json.dump(cfg, open('host-agent-mismatch.json', 'w'))"
+          python -c "import json; cfg = json.load(open('host-agent/host-agent-ci.json')); cfg['name'] = 'not-ci-host'; json.dump(cfg, open('host-agent/host-agent-mismatch.json', 'w'))"
           cd host-agent
           set +e
-          RELAY_HOST_SECRET_FILE=../host.secret ./relay-host -config ../host-agent-mismatch.json -once
+          RELAY_HOST_SECRET_FILE=../host.secret ./relay-host -config host-agent-mismatch.json -once
           code=$?
           set -e
           test "$code" -eq 77 || { echo "want exit 77 on name mismatch, got $code"; exit 1; }
