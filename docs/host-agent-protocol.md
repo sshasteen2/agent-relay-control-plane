@@ -1,8 +1,8 @@
 # Hub ↔ host agent protocol (draft of protocol v1)
 
 **Status:** approved in #6 as the v1 target; cutover plan in #13. The
-hub speaks v1 and still accepts v0. The host agent (#7) speaks v0 and
-moves to v1 next.
+hub speaks v1 and still accepts v0 (#14). The host agent
+speaks v1 (#15).
 
 This is the contract between the hub and the host agent. It is
 language-agnostic on purpose: the hub is Python, the host agent is Go,

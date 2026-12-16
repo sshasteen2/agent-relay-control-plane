@@ -1,9 +1,9 @@
-# relay-host — the host agent (v0, visibility only)
+# relay-host — the host agent (v1, visibility only)
 
 The control plane's per-machine daemon ([issue #3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3)).
 It registers with the hub under its own host invite, then reports every
 agent it can see on this machine, once per heartbeat. It sends no
-commands and accepts none — v0 is view-only, per
+commands and accepts none — v1 is view-only, per
 [`docs/decisions.md`](../docs/decisions.md).
 
 Contract: [`docs/host-agent-protocol.md`](../docs/host-agent-protocol.md).

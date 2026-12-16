@@ -1,4 +1,4 @@
-// relay-host: the control plane's host agent, hub side contract v0.
+// relay-host: the control plane's host agent, hub side contract v1.
 //
 // Visibility only (issue #3): register with the hub, then report every
 // agent this machine can see, once per heartbeat. No control verbs.
