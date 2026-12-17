@@ -4,14 +4,15 @@ name: host-agent-release
 # cross-compiles from one ubuntu runner; no per-OS runners needed.
 #
 #   Dry run (default): build, package, upload as workflow artifacts.
-#   Release run:       also tag and publish a GitHub release with the
-#                      packages and checksums.
+#   Release run:       requires an explicit semver version, runs on
+#                      main only, and tags + publishes a GitHub release
+#                      from a dedicated job (the only one with write).
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version stamp (e.g. v0.2.0). Default: v0.0.0-dev.<run number>'
+        description: 'Version stamp. Dry run default: v0.0.0-dev.<run number>. A release requires explicit semver (e.g. v0.2.0).'
         required: false
         default: ''
       dry_run:
@@ -20,7 +21,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: host-agent-release
@@ -30,6 +31,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     env:
       VERSION: ${{ inputs.version || format('v0.0.0-dev.{0}', github.run_number) }}
     steps:
@@ -39,7 +42,7 @@ jobs:
         with:
           go-version-file: host-agent/go.mod
 
-      - name: Build linux and windows packages
+      - name: Build linux and windows binaries
         working-directory: host-agent
         run: |
           set -eu
@@ -57,24 +60,29 @@ jobs:
         run: |
           set -eu
           cd ../dist
+          # Each archive extracts one relay-host-<version>-<os>-<arch>/
+          # directory with the binary named plain relay-host[.exe], so
+          # the README's `cd` and the installers agree.
           for arch in amd64 arm64; do
-            chmod 0755 "relay-host-linux-${arch}"
-            tar czf "relay-host-${VERSION}-linux-${arch}.tar.gz" \
-              -C . "relay-host-linux-${arch}" \
-              -C ../host-agent relay-host.service host-agent.example.json install.sh
+            dir="relay-host-${VERSION}-linux-${arch}"
+            mkdir "$dir"
+            cp "relay-host-linux-${arch}" "$dir/relay-host"
+            chmod 0755 "$dir/relay-host" "$dir/install.sh" 2>/dev/null || true
+            cp ../host-agent/relay-host.service ../host-agent/host-agent.example.json \
+               ../host-agent/install.sh "$dir/"
+            chmod 0755 "$dir/install.sh"
+            tar czf "relay-host-${VERSION}-linux-${arch}.tar.gz" "$dir"
           done
-          mkdir win
-          cp relay-host-windows-amd64.exe win/relay-host.exe
-          cp ../host-agent/host-agent.example.json ../host-agent/install.ps1 win/
-          (cd win && zip -q "../relay-host-${VERSION}-windows-amd64.zip" \
-            relay-host.exe host-agent.example.json install.ps1)
-          rm -rf win
+          wdir="relay-host-${VERSION}-windows-amd64"
+          mkdir "$wdir"
+          cp relay-host-windows-amd64.exe "$wdir/relay-host.exe"
+          cp ../host-agent/host-agent.example.json ../host-agent/install.ps1 "$wdir/"
+          zip -qr "relay-host-${VERSION}-windows-amd64.zip" "$wdir"
           sha256sum relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip \
             > checksums.txt
           ls -la
 
-      - name: Upload dry-run artifacts
-        if: ${{ inputs.dry_run }}
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: relay-host-${{ env.VERSION }}
@@ -83,14 +91,43 @@ jobs:
             dist/checksums.txt
           if-no-files-found: error
 
-      - name: Publish release
-        if: ${{ !inputs.dry_run }}
+  publish:
+    # Real releases only: explicit semver, from main, and the only job
+    # with write access.
+    if: ${{ !inputs.dry_run }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version || format('v0.0.0-dev.{0}', github.run_number) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guardrails
+        run: |
+          set -eu
+          case "${VERSION}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "a real release needs an explicit semver version like v0.2.0 (got '${VERSION}')"; exit 1 ;;
+          esac
+          if [ "${GITHUB_REF_NAME}" != "main" ]; then
+            echo "releases publish from main only (this run is on '${GITHUB_REF_NAME}')"; exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-host-${{ env.VERSION }}
+          path: dist
+
+      - name: Tag and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          git -C .. tag "${VERSION}"
-          git -C .. push origin "refs/tags/${VERSION}"
+          git tag "${VERSION}"
+          git push origin "refs/tags/${VERSION}"
           cd dist
           gh release create "${VERSION}" \
             --repo "$GITHUB_REPOSITORY" \

@@ -23,20 +23,24 @@ Linux (no sudo; installs to `~/.local/bin`, a `systemd --user` unit,
 and a config skeleton):
 
     tar xzf relay-host-*-linux-*.tar.gz && cd relay-host-*-linux-*
-    ./install.sh   # answers three prompts, prints the start commands
+    ./install.sh   # prompts for the hub address and a host name
 
 Windows (no admin; installs to `%LOCALAPPDATA%\Programs\relay-host`
-and a logon Scheduled Task):
+and a hidden logon Scheduled Task — no execution-time limit, runs on
+battery):
 
     Expand-Archive relay-host-*-windows-amd64.zip
     cd relay-host-*-windows-amd64
     powershell -ExecutionPolicy Bypass -File .\install.ps1
 
-Both installers stop after writing a `hub_url` placeholder and a
-secret placeholder — fill both from the hub machine
-(`relay invite <host-name> --host`), then run the start command the
-installer printed. A real Windows service (svc harness) is future
-work; the logon task is the boring 80% and needs no elevation.
+Both installers prompt for the hub address and a host name, record
+the secret's path in the config (`secret_file` — so neither the
+systemd unit's environment nor the scheduled task has to carry it),
+and write a placeholder there. Replace the placeholder with the
+secret from the hub machine (`relay invite <host-name> --host`),
+then run the start command the installer printed. A real Windows
+service (svc harness) is future work; the logon task is the boring
+80% and needs no elevation.
 
 ## Build
 

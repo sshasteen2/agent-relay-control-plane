@@ -11,16 +11,21 @@
 # system beyond those three places and prints the start commands.
 set -eu
 
-BIN_SRC="$(dirname "$0")/relay-host"
+PKG_DIR="$(dirname "$0")"
+BIN_SRC="$PKG_DIR/relay-host"
 [ -f "$BIN_SRC" ] || { echo "run me from an extracted package (relay-host not found)"; exit 1; }
 
 BIN_DIR="$HOME/.local/bin"
 CONF_DIR="$HOME/.config/relay-host"
 UNIT_DIR="$HOME/.config/systemd/user"
+SECRET_PATH="$CONF_DIR/secret"
+
+# One-line JSON string escaping: backslash first, then quotes.
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
 mkdir -p "$BIN_DIR" "$CONF_DIR" "$UNIT_DIR"
 install -m 0755 "$BIN_SRC" "$BIN_DIR/relay-host"
-install -m 0644 "$(dirname "$0")/relay-host.service" "$UNIT_DIR/relay-host.service"
+install -m 0644 "$PKG_DIR/relay-host.service" "$UNIT_DIR/relay-host.service"
 
 if [ ! -f "$CONF_DIR/host-agent.json" ]; then
   printf 'Hub address (from the invite banner, e.g. 192.168.1.10:8765): '
@@ -35,8 +40,9 @@ if [ ! -f "$CONF_DIR/host-agent.json" ]; then
   HOST_NAME="${HOST_NAME:-$HOSTNAME_DEFAULT}"
   cat > "$CONF_DIR/host-agent.json" <<EOF
 {
-  "hub_url": "$HUB_URL",
-  "name": "$HOST_NAME",
+  "hub_url": "$(json_escape "$HUB_URL")",
+  "name": "$(json_escape "$HOST_NAME")",
+  "secret_file": "$(json_escape "$SECRET_PATH")",
   "herdr_enabled": true
 }
 EOF
@@ -45,14 +51,14 @@ else
   echo "kept existing $CONF_DIR/host-agent.json"
 fi
 
-if [ ! -f "$CONF_DIR/secret" ]; then
+if [ ! -f "$SECRET_PATH" ]; then
   umask 077
-  printf 'paste-the-host-invite-secret-here\n' > "$CONF_DIR/secret"
+  printf 'paste-the-host-invite-secret-here\n' > "$SECRET_PATH"
   umask 022
-  echo "wrote $CONF_DIR/secret — replace the placeholder with the secret from"
+  echo "wrote $SECRET_PATH — replace the placeholder with the secret from"
   echo "'relay invite <name> --host' on the hub machine (treat it like a password)."
 else
-  echo "kept existing $CONF_DIR/secret"
+  echo "kept existing $SECRET_PATH"
 fi
 
 echo

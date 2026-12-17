@@ -18,6 +18,7 @@ type StaticAgent struct {
 type Config struct {
 	HubURL       string        `json:"hub_url"`
 	Secret       string        `json:"secret"`
+	SecretFile   string        `json:"secret_file"`
 	Name         string        `json:"name"`
 	AgentVersion string        `json:"agent_version"`
 	HerdrEnabled bool          `json:"herdr_enabled"`
@@ -53,6 +54,16 @@ func LoadConfig(path string) (Config, error) {
 	// in `systemctl show` or `ps`.
 	if v := os.Getenv("RELAY_HOST_SECRET_FILE"); v != "" {
 		b, err := os.ReadFile(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Secret = strings.TrimSpace(string(b))
+	}
+	// The installer's path: config-keyed, so service environments that
+	// can't set env vars (Windows scheduled tasks) still find the
+	// secret. Env still wins when present.
+	if cfg.Secret == "" && cfg.SecretFile != "" {
+		b, err := os.ReadFile(cfg.SecretFile)
 		if err != nil {
 			return cfg, err
 		}
