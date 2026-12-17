@@ -152,6 +152,14 @@ in `host_agent_meta`, not `host_agents`. So rolling back is just running the
 previous version; `tests/migration_test.py` proves it by replaying the v0 hub's
 SQL against an upgraded database.
 
+The host agents have to roll back with the hub, though. Since #15 the host
+agent sends `v: 1`, and a v0 hub refuses any version but 0. So after the hub
+goes back to v0, a v1 host agent that starts up exits 1 when `host_register`
+is refused, and one that is already running gets a failed heartbeat every
+interval and its host shows as down. Run the v0 host agent build (from before
+#15) on each machine until the hub is upgraded again. The other direction
+needs nothing: the v1 hub still accepts v0 host agents.
+
 ## Settings
 
 | Variable | Default | What it does |
