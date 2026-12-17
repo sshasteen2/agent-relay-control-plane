@@ -183,6 +183,8 @@ def main() -> None:
             print(f"{mark} {h['name']:<16} last heard {_ago(h['last_seen'])}  "
                   f"{h['platform'] or ''} {h['agent_version'] or ''}  "
                   f"tier ceiling {h['tier_ceiling']}".rstrip())
+            if h["labels"]:
+                print("       labels " + "  ".join(f"{k}={v}" for k, v in h["labels"].items()))
             for ag in h["agents"]:
                 detail = f"  ({ag['detail']})" if ag["detail"] else ""
                 since = f" for {_ago(ag['since'])[:-4]}" if ag["since"] else ""

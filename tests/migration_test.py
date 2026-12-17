@@ -112,6 +112,7 @@ with hosts._con() as con:
     check("hosts gained drivers, actions, tier_ceiling",
           {"drivers", "actions", "tier_ceiling"} <= columns(con, "hosts"), columns(con, "hosts"))
     check("audit_log gained actor_class", "actor_class" in columns(con, "audit_log"))
+    check("hosts gained labels", "labels" in columns(con, "hosts"), columns(con, "hosts"))
     check("host_agents is left alone (an older hub inserts into it positionally)",
           columns(con, "host_agents") == {"host", "agent", "harness", "state", "detail",
                                           "updated_at"}, columns(con, "host_agents"))
@@ -139,6 +140,21 @@ check("current hub: forget_host works", hosts.forget_host(host))
 with hosts._con() as con:
     left = con.execute("SELECT COUNT(*) FROM host_agent_meta WHERE host=?", (host,)).fetchone()[0]
 check("forget_host also clears the host's meta rows", left == 0, left)
+
+# Labels set before the rollback, by a current host agent.
+hosts.host_register("old-host", v=1, name="old-host", os="linux", host_agent="0.2.0",
+                    labels={"node": "old.example.lan"})
+
+# A hub from before labels (schema 1) on this database: it sees a newer
+# schema version and leaves the tables alone.
+saved = hosts.SCHEMA_VERSION
+hosts.SCHEMA_VERSION = 1
+try:
+    with hosts._con() as con:
+        check("a hub from before labels runs on the labels schema without migrating",
+              hosts.migrate(con) == saved, hosts._version(con))
+finally:
+    hosts.SCHEMA_VERSION = saved
 
 # An agent the current hub reports working, with meta, before the rollback.
 # Its since is backdated so a reused row would be easy to spot.
@@ -191,6 +207,8 @@ with hosts._con() as con:
     meta = [r[0] for r in con.execute(
         "SELECT agent FROM host_agent_meta WHERE host='old-host'")]
 check("the next heartbeat replaces leftover meta rows", meta == ["a1"], meta)
+check("labels survive a rollback whose hub re-registered the host",
+      old["labels"] == {"node": "old.example.lan"}, old.get("labels"))
 
 # ---- 5b. The database file is replaced while this process keeps running.
 del con

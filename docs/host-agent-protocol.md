@@ -69,7 +69,9 @@ transport.
 { "v": 1, "name": "desktop", "os": "linux", "host_agent": "0.1.0",
   "drivers": ["herdr", "headless"],
   "actions": ["status.get", "agent.wake", "agent.prompt",
-              "agent.interrupt", "agent.start", "agent.stop"] }
+              "agent.interrupt", "agent.start", "agent.stop"],
+  "labels": { "node": "desktop.lan", "namespace": "dev",
+              "workload": "agents" } }
 // reply (the hub sets the cadence)
 { "v": 1, "registered": "desktop", "tier_ceiling": 3,
   "heartbeat_every_seconds": 30, "stale_after_seconds": 90,
@@ -79,6 +81,21 @@ transport.
 `versions` lists every protocol version the hub speaks, so a host agent
 can tell what it may fall back to. During the v0 → v1 cutover that is
 `[0, 1]`; it becomes `[1]` once the hub drops v0.
+
+`drivers` and `actions` may list at most 50 entries each, and the hub
+cuts any entry longer than 80 characters to 80.
+
+`labels` is optional and says where the host runs. The hub keeps
+`node`, `namespace` and `workload` and ignores any other key, so a
+newer host agent can send more without being refused. Each value is a
+string of at most 253 characters (a full DNS name); a longer one is
+refused with `bad_request` rather than cut, because a shortened label
+would name the wrong place. Leaving `labels` out keeps what the hub
+has stored: host agents that predate labels don't send them, and a
+restart must not wipe them. Sending `labels` replaces the stored set,
+and `{}` clears it; labels whose keys are all unknown leave it alone,
+so only `{}` clears. (This differs from `drivers` and `actions`, which
+say what the host can do right now; labels say where it runs.)
 
 Registration is idempotent:
 the invite identity maps to a stable `host_id`, so reconnects and full

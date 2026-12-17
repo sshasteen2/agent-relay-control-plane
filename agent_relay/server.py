@@ -205,11 +205,13 @@ def _host_call(action: str, ctx: Context | None, host: str, v, fn) -> dict:
 def host_register(ctx: Context, v: int = 0, name: str = "", os: str = "",
                   host_agent: str = "", drivers: list[str] | None = None,
                   actions: list[str] | None = None, platform: str = "",
-                  agent_version: str = "", host: str = "") -> dict:
+                  agent_version: str = "", host: str = "",
+                  labels: dict | None = None) -> dict:
     """For host agents: announce this machine to the hub. Needs the host's own invite.
-    v1 sends name, os, host_agent, drivers, actions; v0 sends platform, agent_version."""
+    v1 sends name, os, host_agent, drivers, actions, and optionally labels
+    (node, namespace, workload); v0 sends platform, agent_version."""
     return _host_call("host_register", ctx, host, v, lambda h: hosts.host_register(
-        h, platform, agent_version, v, name, os, host_agent, drivers, actions))
+        h, platform, agent_version, v, name, os, host_agent, drivers, actions, labels))
 
 
 @mcp.tool()
