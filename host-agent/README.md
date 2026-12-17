@@ -22,7 +22,7 @@ package carries its installer.
 Linux (no sudo; installs to `~/.local/bin`, a `systemd --user` unit,
 and a config skeleton):
 
-    tar xzf relay-host-*-linux-*.tar.gz && cd relay-host-*-linux-*
+    tar xzf relay-host-*-linux-*.tar.gz && cd relay-host-*-linux-*/
     ./install.sh   # prompts for the hub address and a host name
 
 Windows (no admin; installs to `%LOCALAPPDATA%\Programs\relay-host`
@@ -32,6 +32,10 @@ battery):
     Expand-Archive relay-host-*-windows-amd64.zip
     cd relay-host-*-windows-amd64
     powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+(The zip is flat, so however you extract it there is exactly one
+folder to `cd` into; the linux `cd` carries a trailing slash so the
+glob matches the extracted directory, not the `.tar.gz` beside it.)
 
 Both installers prompt for the hub address and a host name, record
 the secret's path in the config (`secret_file` — so neither the

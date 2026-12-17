@@ -2,7 +2,7 @@
 # Install relay-host from an extracted release package (linux).
 #
 #   tar xzf relay-host-*-linux-*.tar.gz
-#   cd relay-host-*-linux-*
+#   cd relay-host-*-linux-*/     # trailing slash: skip the .tar.gz
 #   ./install.sh
 #
 # User-local on purpose: no sudo, harnesses need your environment anyway

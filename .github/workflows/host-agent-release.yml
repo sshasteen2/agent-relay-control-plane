@@ -38,6 +38,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Early guardrails
+        # Fail fast: a bad version or branch must not spend a full
+        # cross-compile before dying in publish. (publish repeats
+        # these as a backstop.)
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ "${{ inputs.dry_run }}" != "true" ]; then
+            [ -n "${VERSION_INPUT}" ] || {
+              echo "a real release needs an explicit version input (blank means dry-run naming)"; exit 1; }
+            echo "${VERSION_INPUT}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || {
+              echo "version '${VERSION_INPUT}' is not semver like v0.2.0 (prerelease/build suffix ok)"; exit 1; }
+            [ "${GITHUB_REF_NAME}" = "main" ] || {
+              echo "releases publish from main only (this run is on '${GITHUB_REF_NAME}')"; exit 1; }
+            git ls-remote --exit-code --tags origin "refs/tags/${VERSION_INPUT}" >/dev/null 2>&1 && {
+              echo "tag ${VERSION_INPUT} already exists — releases are never moved"; exit 1; }
+            true
+          fi
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: host-agent/go.mod
@@ -76,7 +96,10 @@ jobs:
           mkdir "$wdir"
           cp relay-host-windows-amd64.exe "$wdir/relay-host.exe"
           cp ../host-agent/host-agent.example.json ../host-agent/install.ps1 "$wdir/"
-          zip -qr "relay-host-${VERSION}-windows-amd64.zip" "$wdir"
+          # Windows zips FLAT (files at the archive root): Explorer's
+          # Extract All creates a folder named after the zip, so a
+          # staged folder inside would nest two levels deep.
+          (cd "$wdir" && zip -q "../relay-host-${VERSION}-windows-amd64.zip" *)
           sha256sum relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip \
             > checksums.txt
           # Only releaseables leave this runner: the staging
