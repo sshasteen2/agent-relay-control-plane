@@ -23,18 +23,24 @@ install -m 0755 "$BIN_SRC" "$BIN_DIR/relay-host"
 install -m 0644 "$(dirname "$0")/relay-host.service" "$UNIT_DIR/relay-host.service"
 
 if [ ! -f "$CONF_DIR/host-agent.json" ]; then
+  printf 'Hub address (from the invite banner, e.g. 192.168.1.10:8765): '
+  read -r HUB
+  case "$HUB" in
+    http://*|https://*) HUB_URL="$HUB" ;;
+    *) HUB_URL="http://$HUB" ;;
+  esac
   HOSTNAME_DEFAULT="$(hostname 2>/dev/null || echo hostname-here)"
   printf 'Name this host for the hub (e.g. %s): ' "$HOSTNAME_DEFAULT"
   read -r HOST_NAME
   HOST_NAME="${HOST_NAME:-$HOSTNAME_DEFAULT}"
   cat > "$CONF_DIR/host-agent.json" <<EOF
 {
-  "hub_url": "http://HUB-ADDRESS:8765",
+  "hub_url": "$HUB_URL",
   "name": "$HOST_NAME",
   "herdr_enabled": true
 }
 EOF
-  echo "wrote $CONF_DIR/host-agent.json — set hub_url to your hub's address."
+  echo "wrote $CONF_DIR/host-agent.json — hub_url $HUB_URL (RELAY_HUB_URL overrides it)."
 else
   echo "kept existing $CONF_DIR/host-agent.json"
 fi

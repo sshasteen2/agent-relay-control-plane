@@ -24,16 +24,18 @@ Copy-Item (Join-Path $pkg "relay-host.exe") $exe -Force
 Copy-Item (Join-Path $pkg "host-agent.example.json") $confDir -Force -ErrorAction SilentlyContinue
 
 if (-not (Test-Path $json)) {
+    $hub = Read-Host "Hub address (from the invite banner, e.g. 192.168.1.10:8765)"
+    if ($hub -notmatch '^https?://') { $hub = "http://$hub" }
     $name = Read-Host "Name this host for the hub (e.g. $env:COMPUTERNAME)"
     if (-not $name) { $name = $env:COMPUTERNAME }
     @"
 {
-  "hub_url": "http://HUB-ADDRESS:8765",
+  "hub_url": "$hub",
   "name": "$name",
   "herdr_enabled": false
 }
 "@ | Set-Content -Encoding UTF8 $json
-    Write-Host "wrote $json - set hub_url to your hub's address."
+    Write-Host "wrote $json - hub_url $hub (RELAY_HUB_URL overrides it)."
 } else {
     Write-Host "kept existing $json"
 }
