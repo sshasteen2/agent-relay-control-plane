@@ -52,6 +52,47 @@ Flags: `-once` (register, one heartbeat, exit — used by tests/CI),
 - Anything unmappable normalizes to `unknown`; a driver error is logged
   and the heartbeat still goes out with what the other drivers saw.
 
+## Discovery
+
+Two kinds of drivers feed a heartbeat, and the direct store readers
+mean the agent has something real to say on machines without herdr:
+
+- **herdr** (when enabled) — structured state from a local herdr
+  server, including TUI-level states like `blocked`.
+- **direct** — reads each harness's own session store:
+  claude `~/.claude/projects`, codex `~/.codex/sessions`,
+  pi `~/.pi/agent/sessions` (jsonl), hermes `~/.hermes/state.db`
+  (SQLite; the WAL's mtime is the activity signal). Sessions are
+  named `harness@<short-id>` — disjoint from herdr's `name@pane`.
+
+States are only what the store can prove. `working` means the store
+was touched in the last 2 minutes. `idle` means quiet, but live
+processes of that harness exist (Linux `/proc`, exact argv0/comm
+match) — and the driver never calls more sessions idle than there are
+live processes, newest first, because it can't tie a quiet file to a
+specific process. On Windows and macOS there is no process table, so
+only `working` is provable and quiet sessions are unreported. So are
+quiet sessions with no live process anywhere: a dead session is not
+an agent. Process matching is by name only (argv0 basename or kernel
+comm), and only counts processes owned by this user — so an unrelated
+binary that happens to be named `claude` or `pi` can back an idle
+claim, never another user's processes; herdr remains the
+authoritative driver where it is installed. Never `blocked` — that
+needs the TUI, which is herdr's job.
+Detail is left empty: the encoded project directory would leak the
+working directory to every agent that can read the status view, and
+Claude subagent transcripts (`subagents/`) don't count as agents.
+
+Ownership is per harness at merge time: whatever herdr reports, the
+direct driver drops — including while herdr is down (its last known
+list keeps the claim), so the same session can never appear twice
+under two names. A herdr-enabled machine therefore gains only what
+herdr doesn't manage — a desktop hermes, for example.
+
+`direct_drivers` in the config selects the harnesses; the key absent
+means all four, an empty list means none. Defaults are off-when-herdr-
+covers-it at runtime, so the installers need no per-platform config.
+
 ## Keep it running
 
 As the user, never as a system service (harnesses need your
