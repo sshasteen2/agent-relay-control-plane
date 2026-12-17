@@ -1,0 +1,99 @@
+name: host-agent-release
+
+# Manual builds of installable agent packages (linux + windows). The Go
+# cross-compiles from one ubuntu runner; no per-OS runners needed.
+#
+#   Dry run (default): build, package, upload as workflow artifacts.
+#   Release run:       also tag and publish a GitHub release with the
+#                      packages and checksums.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version stamp (e.g. v0.2.0). Default: v0.0.0-dev.<run number>'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Build and upload artifacts only, no release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: host-agent-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ inputs.version || format('v0.0.0-dev.{0}', github.run_number) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: host-agent/go.mod
+
+      - name: Build linux and windows packages
+        working-directory: host-agent
+        run: |
+          set -eu
+          LDFLAGS="-s -w -X main.version=${VERSION}"
+          mkdir -p ../dist
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            GOOS=${target%/*}; GOARCH=${target#*/}
+            ext=""; [ "$GOOS" = windows ] && ext=".exe"
+            CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
+              -o "../dist/relay-host-${GOOS}-${GOARCH}${ext}" .
+          done
+
+      - name: Package
+        working-directory: host-agent
+        run: |
+          set -eu
+          cd ../dist
+          for arch in amd64 arm64; do
+            chmod 0755 "relay-host-linux-${arch}"
+            tar czf "relay-host-${VERSION}-linux-${arch}.tar.gz" \
+              -C . "relay-host-linux-${arch}" \
+              -C ../host-agent relay-host.service host-agent.example.json install.sh
+          done
+          mkdir win
+          cp relay-host-windows-amd64.exe win/relay-host.exe
+          cp ../host-agent/host-agent.example.json ../host-agent/install.ps1 win/
+          (cd win && zip -q "../relay-host-${VERSION}-windows-amd64.zip" \
+            relay-host.exe host-agent.example.json install.ps1)
+          rm -rf win
+          sha256sum relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip \
+            > checksums.txt
+          ls -la
+
+      - name: Upload dry-run artifacts
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-host-${{ env.VERSION }}
+          path: |
+            dist/relay-host-*
+            dist/checksums.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git -C .. tag "${VERSION}"
+          git -C .. push origin "refs/tags/${VERSION}"
+          cd dist
+          gh release create "${VERSION}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "relay-host ${VERSION}" \
+            --notes "Manual host-agent release. Install: extract and run install.sh (linux) or install.ps1 (windows). Verify with checksums.txt." \
+            relay-host-${VERSION}-* checksums.txt
