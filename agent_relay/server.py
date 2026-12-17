@@ -48,6 +48,10 @@ def _resolve(verified: str | None, agent: str) -> str:
         return verified
     if not agent:
         raise core.RelayError("Pass your relay name as 'agent'.")
+    if agent in (core.HUMAN, "all"):
+        # The human speaks through the relay CLI (relay say, relay nudge), never
+        # over MCP or REST, so nobody can send as them by naming themselves.
+        raise core.RelayError(f"'{agent}' is reserved. Pass your own relay name as 'agent'.")
     return agent
 
 
