@@ -30,7 +30,18 @@ Copy-Item (Join-Path $pkg "relay-host.exe") $exe -Force
 Copy-Item (Join-Path $pkg "host-agent.example.json") $confDir -Force -ErrorAction SilentlyContinue
 
 if (-not (Test-Path $json)) {
-    $hub = Read-Host "Hub address (from the invite banner, e.g. 192.168.1.10:8765)"
+    # An empty answer must never write hub_url "http://" — a config
+    # that can never connect. Re-prompt up to three times, then fail
+    # loudly instead of silently installing something broken.
+    $hub = ""
+    for ($i = 0; $i -lt 3; $i++) {
+        $hub = Read-Host "Hub address (from the invite banner, e.g. 192.168.1.10:8765)"
+        if ($hub) { break }
+    }
+    if (-not $hub) {
+        Write-Error "a hub address is required - run install.ps1 in a PowerShell window and answer the prompt."
+        exit 1
+    }
     if ($hub -notmatch '^https?://') { $hub = "http://$hub" }
     $name = Read-Host "Name this host for the hub (e.g. $env:COMPUTERNAME)"
     if (-not $name) { $name = $env:COMPUTERNAME }
@@ -57,10 +68,16 @@ if (-not (Test-Path $secret)) {
 
 # The agent reads the secret from the config's secret_file key, so the
 # task needs no environment. Hidden window at logon, no 72-hour limit,
-# runs on battery.
+# runs on battery. Apostrophes in profile paths (O'Brien) would break
+# the single-quoted sections, so they are doubled per PowerShell rules.
+$exeQ = $exe.Replace("'", "''")
+$jsonQ = $json.Replace("'", "''")
+$inner = "& '$exeQ' -config '$jsonQ'"
 $action    = New-ScheduledTaskAction -Execute "powershell.exe" `
-    -Argument "-NoProfile -WindowStyle Hidden -Command `"& '$exe' -config '$json'`""
-$trigger   = New-ScheduledTaskTrigger -AtLogOn
+    -Argument "-NoProfile -WindowStyle Hidden -Command `"$inner`""
+# Scope the trigger to this user: an unscoped -AtLogOn fires at every
+# account's logon while running as this principal.
+$trigger   = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" `
@@ -74,11 +91,10 @@ try {
 }
 
 Write-Host ""
-Write-Host "Installed and registered a logon task. Start it now with:"
-schtasks /Run /TN "relay-host" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning "schtasks /Run returned $LASTEXITCODE - start it from Task Scheduler manually."
-}
+Write-Host "Installed and registered a logon task. Do NOT start it yet - the"
+Write-Host "secret above is still a placeholder. Paste the real secret, then"
+Write-Host "start it with:"
+Write-Host "  schtasks /Run /TN `"relay-host`""
 Write-Host "Check in with:"
 Write-Host "  schtasks /Query /TN `"relay-host`" /V"
 Write-Host "Remove it with:"

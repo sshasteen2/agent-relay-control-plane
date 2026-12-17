@@ -54,4 +54,16 @@ func TestLoadConfigSecretFile(t *testing.T) {
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("missing secret_file should error at load")
 	}
+
+	// The example config ships "agent_version": "" — it must not
+	// blank the ldflags-stamped version the hub displays.
+	write(map[string]string{"hub_url": "http://hub:8765", "secret_file": secret,
+		"agent_version": ""})
+	cfg, err = LoadConfig(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.AgentVersion == "" {
+		t.Fatal("empty agent_version in config must re-default to the stamped version")
+	}
 }

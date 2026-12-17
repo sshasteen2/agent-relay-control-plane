@@ -67,10 +67,9 @@ jobs:
             dir="relay-host-${VERSION}-linux-${arch}"
             mkdir "$dir"
             cp "relay-host-linux-${arch}" "$dir/relay-host"
-            chmod 0755 "$dir/relay-host" "$dir/install.sh" 2>/dev/null || true
             cp ../host-agent/relay-host.service ../host-agent/host-agent.example.json \
                ../host-agent/install.sh "$dir/"
-            chmod 0755 "$dir/install.sh"
+            chmod 0755 "$dir/relay-host" "$dir/install.sh"
             tar czf "relay-host-${VERSION}-linux-${arch}.tar.gz" "$dir"
           done
           wdir="relay-host-${VERSION}-windows-amd64"
@@ -80,15 +79,21 @@ jobs:
           zip -qr "relay-host-${VERSION}-windows-amd64.zip" "$wdir"
           sha256sum relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip \
             > checksums.txt
-          ls -la
+          # Only releaseables leave this runner: the staging
+          # directories stay local (an artifact glob like relay-host-*
+          # would collect them as directories, and gh cannot upload a
+          # directory as a release asset — the first real release
+          # would ship a tag with zero assets).
+          mkdir release
+          mv relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip \
+            checksums.txt release/
+          ls -la release/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: relay-host-${{ env.VERSION }}
-          path: |
-            dist/relay-host-*
-            dist/checksums.txt
+          path: dist/release/*
           if-no-files-found: error
 
   publish:
@@ -106,15 +111,26 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Guardrails
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
         run: |
           set -eu
-          case "${VERSION}" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "a real release needs an explicit semver version like v0.2.0 (got '${VERSION}')"; exit 1 ;;
-          esac
+          # An empty version input means the dry-run default name
+          # (v0.0.0-dev.<run>), which the old case-glob happily
+          # matched — so a release dispatch with the version left
+          # blank published a junk release. Require the input, then
+          # hold it to semver.
+          [ -n "${VERSION_INPUT}" ] || {
+            echo "a real release needs an explicit version input (blank means dry-run naming)"; exit 1; }
+          echo "${VERSION_INPUT}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || {
+            echo "version '${VERSION_INPUT}' is not semver like v0.2.0 (prerelease/build suffix ok)"; exit 1; }
           if [ "${GITHUB_REF_NAME}" != "main" ]; then
             echo "releases publish from main only (this run is on '${GITHUB_REF_NAME}')"; exit 1
           fi
+          # Fail on an existing tag before spending the download.
+          git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1 && {
+            echo "tag ${VERSION} already exists — releases are never moved"; exit 1; }
+          true
 
       - uses: actions/download-artifact@v4
         with:
@@ -128,9 +144,13 @@ jobs:
           set -eu
           git tag "${VERSION}"
           git push origin "refs/tags/${VERSION}"
+          EXTRA=""
+          case "${VERSION}" in *-*) EXTRA="--prerelease" ;; esac
           cd dist
-          gh release create "${VERSION}" \
+          # Explicit extensions: a bare relay-host-* glob must never
+          # try to upload a directory.
+          gh release create "${VERSION}" $EXTRA \
             --repo "$GITHUB_REPOSITORY" \
             --title "relay-host ${VERSION}" \
-            --notes "Manual host-agent release. Install: extract and run install.sh (linux) or install.ps1 (windows). Verify with checksums.txt." \
-            relay-host-${VERSION}-* checksums.txt
+            --notes "Manual host-agent release. Install: extract and run install.sh (linux) or install.ps1 (windows). checksums.txt covers download integrity (sha256 over each archive)." \
+            relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip checksums.txt

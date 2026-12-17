@@ -75,6 +75,12 @@ func LoadConfig(path string) (Config, error) {
 	if v := os.Getenv("HERDR_SESSION"); v != "" {
 		cfg.HerdrSession = v
 	}
+	// The example config ships "agent_version": "" — an unmarshal of
+	// that blanks the ldflags-stamped default above, and the hub then
+	// shows an empty version. Re-default after unmarshal.
+	if cfg.AgentVersion == "" {
+		cfg.AgentVersion = version
+	}
 	if cfg.Name == "" {
 		h, err := os.Hostname()
 		if err != nil {

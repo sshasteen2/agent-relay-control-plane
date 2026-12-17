@@ -28,15 +28,24 @@ install -m 0755 "$BIN_SRC" "$BIN_DIR/relay-host"
 install -m 0644 "$PKG_DIR/relay-host.service" "$UNIT_DIR/relay-host.service"
 
 if [ ! -f "$CONF_DIR/host-agent.json" ]; then
-  printf 'Hub address (from the invite banner, e.g. 192.168.1.10:8765): '
-  read -r HUB
+  # An empty answer or a closed stdin must never write a broken
+  # config: re-prompt on empty, fail loudly on EOF. (Under set -eu a
+  # bare `read` would otherwise kill the script mid-install, after
+  # the binary landed but before any config existed.)
+  HUB=""
+  while [ -z "$HUB" ]; do
+    printf 'Hub address (from the invite banner, e.g. 192.168.1.10:8765): '
+    read -r HUB || { echo; echo "no hub address given — rerun ./install.sh in a terminal"; exit 1; }
+    [ -z "$HUB" ] && echo "an address is required."
+  done
   case "$HUB" in
     http://*|https://*) HUB_URL="$HUB" ;;
     *) HUB_URL="http://$HUB" ;;
   esac
   HOSTNAME_DEFAULT="$(hostname 2>/dev/null || echo hostname-here)"
   printf 'Name this host for the hub (e.g. %s): ' "$HOSTNAME_DEFAULT"
-  read -r HOST_NAME
+  HOST_NAME=""
+  read -r HOST_NAME || HOST_NAME=""
   HOST_NAME="${HOST_NAME:-$HOSTNAME_DEFAULT}"
   cat > "$CONF_DIR/host-agent.json" <<EOF
 {
