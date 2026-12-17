@@ -180,13 +180,40 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 }
 
 // collect runs every driver and merges their agents into one list with
-// unique names. When a driver fails, its last known agents (the
-// renamed versions that were actually reported) are re-reported as
-// dropped — through the same name claim, so a lost driver's names
-// still hold their spot against other drivers — and marked
-// "<driver> unavailable" so the hub alerts instead of them vanishing
-// silently from the view.
+// unique names. A first pass gathers results: herdr's harnesses own
+// those agents on this machine (the ownership rule — the direct
+// driver drops any agent of a harness herdr reported, and keeps
+// owning them even while herdr is down, by way of herdr's last known
+// list), so the same session can't show up twice under two names.
+// When a driver fails, its last known agents (the renamed versions
+// that were actually reported) are re-reported as dropped — through
+// the same name claim, so a lost driver's names still hold their spot
+// against other drivers — and marked "<driver> unavailable" so the hub
+// alerts instead of them vanishing silently from the view.
 func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) []Agent {
+	got := map[string][]Agent{}
+	failed := map[string]bool{}
+	owned := map[string]bool{}
+	for _, d := range drivers {
+		agents, err := d.Agents()
+		if err != nil {
+			log.Warn("driver", "driver", d.Name(), "err", err)
+			failed[d.Name()] = true
+			continue
+		}
+		if d.Name() == "herdr" {
+			for _, a := range agents {
+				owned[a.Harness] = true
+			}
+		}
+		got[d.Name()] = agents
+	}
+	if failed["herdr"] {
+		for _, a := range lastKnown["herdr"] {
+			owned[a.Harness] = true
+		}
+	}
+
 	var out []Agent
 	seen := map[string]string{} // agent name -> driver that claimed it
 	claim := func(a Agent, driver string) (Agent, bool) {
@@ -209,9 +236,7 @@ func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) [
 		return a, true
 	}
 	for _, d := range drivers {
-		agents, err := d.Agents()
-		if err != nil {
-			log.Warn("driver", "driver", d.Name(), "err", err)
+		if failed[d.Name()] {
 			for _, a := range lastKnown[d.Name()] {
 				if claimed, ok := claim(a, d.Name()); ok {
 					claimed.State = "dropped"
@@ -220,6 +245,16 @@ func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) [
 				}
 			}
 			continue
+		}
+		agents := got[d.Name()]
+		if d.Name() == "direct" {
+			kept := make([]Agent, 0, len(agents))
+			for _, a := range agents {
+				if !owned[a.Harness] {
+					kept = append(kept, a)
+				}
+			}
+			agents = kept
 		}
 		reported := make([]Agent, 0, len(agents))
 		for _, a := range agents {

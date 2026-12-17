@@ -52,6 +52,37 @@ Flags: `-once` (register, one heartbeat, exit — used by tests/CI),
 - Anything unmappable normalizes to `unknown`; a driver error is logged
   and the heartbeat still goes out with what the other drivers saw.
 
+## Discovery
+
+Two kinds of drivers feed a heartbeat, and the direct store readers
+mean the agent has something real to say on machines without herdr:
+
+- **herdr** (when enabled) — structured state from a local herdr
+  server, including TUI-level states like `blocked`.
+- **direct** — reads each harness's own session store:
+  claude `~/.claude/projects`, codex `~/.codex/sessions`,
+  pi `~/.pi/agent/sessions` (jsonl), hermes `~/.hermes/state.db`
+  (SQLite; the WAL's mtime is the activity signal). Sessions are
+  named `harness@<short-id>` — disjoint from herdr's `name@pane`.
+
+States are only what the store can prove: `working` when the store
+was touched in the last 2 minutes; `idle` when quiet but a live
+process of that harness exists (Linux `/proc`, exact argv0/comm
+match); `unknown` when there's recent activity we can't confirm
+(Windows has no `/proc` yet). Never `blocked` — reading that needs
+the TUI, which is herdr's job. Quiet sessions with no live process
+are simply not reported: a dead session is not an agent.
+
+Ownership is per harness at merge time: whatever herdr reports, the
+direct driver drops — including while herdr is down (its last known
+list keeps the claim), so the same session can never appear twice
+under two names. A herdr-enabled machine therefore gains only what
+herdr doesn't manage — a desktop hermes, for example.
+
+`direct_drivers` in the config selects the harnesses; the key absent
+means all four, an empty list means none. Defaults are off-when-herdr-
+covers-it at runtime, so the installers need no per-platform config.
+
 ## Keep it running
 
 As the user, never as a system service (harnesses need your

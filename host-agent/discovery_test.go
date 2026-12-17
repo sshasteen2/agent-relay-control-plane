@@ -48,8 +48,9 @@ func TestNormalizeState(t *testing.T) {
 
 func TestBuildDriversStatic(t *testing.T) {
 	cfg := Config{
-		HerdrEnabled: false,
-		StaticAgents: []StaticAgent{{Agent: "scraper", Harness: "custom", State: "weird"}},
+		HerdrEnabled:  false,
+		DirectDrivers: []string{}, // explicit off: statics only
+		StaticAgents:  []StaticAgent{{Agent: "scraper", Harness: "custom", State: "weird"}},
 	}
 	drivers := BuildDrivers(cfg)
 	if len(drivers) != 1 {
@@ -68,7 +69,8 @@ func TestBuildDriversStatic(t *testing.T) {
 }
 
 func TestStaticAgentEmptyHarnessFallsBackToAgent(t *testing.T) {
-	cfg := Config{HerdrEnabled: false, StaticAgents: []StaticAgent{{Agent: "bot", State: "standby"}}}
+	cfg := Config{HerdrEnabled: false, DirectDrivers: []string{},
+		StaticAgents: []StaticAgent{{Agent: "bot", State: "standby"}}}
 	drivers := BuildDrivers(cfg)
 	agents, _ := drivers[0].Agents()
 	if agents[0].Harness != "bot" {

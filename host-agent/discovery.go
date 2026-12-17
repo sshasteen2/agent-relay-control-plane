@@ -33,6 +33,13 @@ func BuildDrivers(cfg Config) []Driver {
 	if cfg.HerdrEnabled {
 		out = append(out, &HerdrDriver{Bin: cfg.HerdrBin, Session: cfg.HerdrSession})
 	}
+	direct := cfg.DirectDrivers
+	if direct == nil {
+		direct = defaultDirectDrivers
+	}
+	if len(direct) > 0 {
+		out = append(out, &DirectDriver{Harness: direct})
+	}
 	for _, sa := range cfg.StaticAgents {
 		st := normalizeState(sa.State)
 		harness := sa.Harness

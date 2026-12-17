@@ -24,6 +24,12 @@ type Config struct {
 	HerdrBin     string        `json:"herdr_bin"`
 	HerdrSession string        `json:"herdr_session"`
 	StaticAgents []StaticAgent `json:"static_agents"`
+	// DirectDrivers selects the store-reading drivers (claude, codex,
+	// pi, hermes). nil (the key absent) means the default set; an
+	// empty list means none. Whatever herdr reports wins either way —
+	// collect drops direct findings for harnesses herdr already
+	// covers, so enabling both never double-reports an agent.
+	DirectDrivers []string `json:"direct_drivers"`
 }
 
 func LoadConfig(path string) (Config, error) {
