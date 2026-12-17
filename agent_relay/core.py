@@ -45,7 +45,22 @@ CREATE TABLE IF NOT EXISTS standby (
     agent TEXT PRIMARY KEY, since TEXT, until TEXT);
 CREATE TABLE IF NOT EXISTS invites (
     agent TEXT PRIMARY KEY, token_hash TEXT UNIQUE, created_at TEXT);
+CREATE TABLE IF NOT EXISTS core_settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS identity_classes (identity TEXT PRIMARY KEY, class TEXT);
+CREATE TABLE IF NOT EXISTS class_capabilities (
+    class TEXT, capability TEXT, PRIMARY KEY (class, capability));
+CREATE TABLE IF NOT EXISTS identity_capabilities (
+    identity TEXT, capability TEXT, granted_at TEXT, PRIMARY KEY (identity, capability));
+CREATE TABLE IF NOT EXISTS message_grants (
+    sender TEXT, recipient TEXT, thread TEXT NOT NULL DEFAULT '',
+    granted_at TEXT, source TEXT, PRIMARY KEY (sender, recipient, thread));
+CREATE TABLE IF NOT EXISTS core_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, actor TEXT, actor_class TEXT,
+    action TEXT, target TEXT, result TEXT, detail TEXT);
 """
+# The messaging matrix (#8) uses the last six tables. They're new tables only,
+# so an older relay still runs on this database; it just doesn't enforce the
+# matrix (it fails open until the relay is upgraded again).
 
 STANDBY_HINT = ("Handle these, then call wait_for_messages again to stay on "
                 "standby, unless human told you to stop.")
@@ -66,6 +81,12 @@ def _db() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
+    # Seed the owner's broadcast capability only when it's missing: an
+    # INSERT OR IGNORE would take the write lock on every connection, reads too.
+    if not con.execute("SELECT 1 FROM class_capabilities WHERE class='owner' "
+                       "AND capability='broadcast'").fetchone():
+        con.execute("INSERT OR IGNORE INTO class_capabilities VALUES ('owner', 'broadcast')")
+        con.commit()
     return con
 
 
@@ -195,23 +216,261 @@ def propose_brief_change(agent: str, proposal: str) -> dict:
             "status": "pending: the human decides whether to change the brief"}
 
 
+# ---------------------------------------------------------------- messaging matrix
+# Who may message whom (#8). Off by default; strict mode makes it deny-by-default
+# for agents. Identity classes and capabilities are data: no row in
+# identity_classes means class "agent", except the "human" alias, which is the
+# first "owner". Owner-class identities are reachable by anyone and may reach
+# anyone. Only the human's CLI changes the matrix; there is no agent tool for it.
+
+STRICT_STATES = ("on", "off")
+
+
+def _setting(con, key: str) -> str | None:
+    row = con.execute("SELECT value FROM core_settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _put_setting(con, key: str, value: str) -> None:
+    con.execute("INSERT OR REPLACE INTO core_settings VALUES (?,?)", (key, value))
+
+
+def _class_of(con, identity: str) -> str:
+    row = con.execute("SELECT class FROM identity_classes WHERE identity=?",
+                      (identity,)).fetchone()
+    if row:
+        return row[0]
+    return "owner" if identity == HUMAN else "agent"
+
+
+def _capabilities(con, identity: str) -> set[str]:
+    return {r[0] for r in con.execute(
+        "SELECT capability FROM class_capabilities WHERE class=? UNION "
+        "SELECT capability FROM identity_capabilities WHERE identity=?",
+        (_class_of(con, identity), identity))}
+
+
+def _core_audit(con, actor: str, action: str, target: str = "", result: str = "ok",
+                detail: str = "", verified: bool = True, actor_class: str | None = None) -> None:
+    """actor_class: given for actors that aren't identities (the relay itself);
+    left NULL for unverified callers, whose name is only what they claimed."""
+    if actor_class is None and verified:
+        actor_class = _class_of(con, actor)
+    con.execute("INSERT INTO core_audit (at, actor, actor_class, action, target, result, "
+                "detail) VALUES (?,?,?,?,?,?,?)",
+                (now(), actor, actor_class, action, target, result, detail))
+
+
+def strict_mode() -> str:
+    """'on', 'off', or 'unset' (never chosen: serve --public will turn it on)."""
+    with _db() as con:
+        return _setting(con, "strict_mode") or "unset"
+
+
+def _carry_over(con, actor: str, actor_class: str | None) -> list[list[str]]:
+    """Grant both ways every pair of registered agents that have messaged each
+    other directly. Broadcasts and the human don't count (#8)."""
+    agents = {r[0] for r in con.execute("SELECT name FROM agents")}
+    pairs = set()
+    for sender, recipients in con.execute("SELECT DISTINCT sender, recipients FROM messages"):
+        names = [r.strip() for r in (recipients or "").split(",") if r.strip()]
+        if sender not in agents or "all" in names:
+            continue
+        pairs.update(tuple(sorted((sender, r))) for r in names if r in agents and r != sender)
+    carried = []
+    for a, b in sorted(pairs):
+        added = False
+        for x, y in ((a, b), (b, a)):
+            if con.execute("INSERT OR IGNORE INTO message_grants VALUES (?,?,'',?,?)",
+                           (x, y, now(), "carried_over")).rowcount:
+                _core_audit(con, actor, "carried_over", f"{x}->{y}", actor_class=actor_class)
+                added = True
+        if added:  # a pair the human had already allowed isn't reported as carried
+            carried.append([a, b])
+    return carried
+
+
+def set_strict(on: bool, actor: str = HUMAN, only_if_unset: bool = False,
+               actor_class: str | None = None) -> dict:
+    """Turn strict mode on or off. The first time it turns on, pairs that already
+    talked are carried over (only then, so time spent off can't widen it later).
+    only_if_unset: for serve --public, which never overrides the human's choice."""
+    with _db() as con:
+        con.execute("BEGIN IMMEDIATE")  # one process decides the first carry-over
+        was = _setting(con, "strict_mode") or "unset"
+        if only_if_unset and was != "unset":
+            return {"strict": was, "changed": False, "carried_over": []}
+        state = "on" if on else "off"
+        if state == was:
+            return {"strict": was, "changed": False, "carried_over": []}
+        _put_setting(con, "strict_mode", state)
+        _core_audit(con, actor, f"strict_{state}", detail=f"was {was}",
+                    actor_class=actor_class)
+        carried = []
+        if on and not _setting(con, "strict_first_on_at"):
+            _put_setting(con, "strict_first_on_at", now())
+            carried = _carry_over(con, actor, actor_class)
+    return {"strict": state, "changed": state != was, "carried_over": carried}
+
+
+def carried_lines(pairs: list[list[str]]) -> list[str]:
+    """How to show carried-over pairs when they're created, so the human can
+    review them: in local mode their names were self-declared."""
+    if not pairs:
+        return []
+    return (["Carried over from earlier direct messages (allowed both ways):"]
+            + [f"  {a} <-> {b}" for a, b in pairs]
+            + ["Review these; remove any you don't want with: relay deny <a> <b>"])
+
+
+def _check_name(con, name: str) -> None:
+    if not NAME_RE.match(name) or name == "all":
+        raise RelayError(f"'{name}' isn't an identity name (1-40 letters, digits, "
+                         "'_', '.', '-'; not 'all').")
+    if _class_of(con, name) == "owner":
+        raise RelayError(f"'{name}' is owner-class, so it's always reachable both ways; "
+                         "no grant needed.")
+
+
+def _directions(con, a: str, b: str, one_way: bool) -> list[tuple[str, str]]:
+    _check_name(con, a)
+    _check_name(con, b)
+    if a == b:
+        raise RelayError("A grant needs two different identities.")
+    return [(a, b)] if one_way else [(a, b), (b, a)]
+
+
+def _check_broadcast_args(b: str, one_way: bool, broadcast: bool) -> None:
+    if broadcast and (b or one_way):
+        raise RelayError("--broadcast takes a single name, without a second name "
+                         "or --one-way.")
+    if not broadcast and not b:
+        raise RelayError("Name two identities, or one with --broadcast.")
+
+
+def allow(a: str, b: str = "", one_way: bool = False, broadcast: bool = False,
+          actor: str = HUMAN) -> dict:
+    """Human only (the CLI): let a message b, and b message a unless one_way.
+    broadcast: let a message 'all' instead."""
+    _check_broadcast_args(b, one_way, broadcast)
+    with _db() as con:
+        if broadcast:
+            _check_name(con, a)
+            con.execute("INSERT OR IGNORE INTO identity_capabilities VALUES (?,?,?)",
+                        (a, "broadcast", now()))
+            _core_audit(con, actor, "allow", f"{a}->all")
+            return {"allowed": [f"{a}->all"]}
+        done = []
+        for x, y in _directions(con, a, b, one_way):
+            con.execute("INSERT INTO message_grants VALUES (?,?,'',?,?) "
+                        "ON CONFLICT (sender, recipient, thread) DO UPDATE SET "
+                        "granted_at=excluded.granted_at, "
+                        "source=excluded.source", (x, y, now(), "human"))
+            _core_audit(con, actor, "allow", f"{x}->{y}")
+            done.append(f"{x}->{y}")
+    return {"allowed": done}
+
+
+def deny(a: str, b: str = "", one_way: bool = False, broadcast: bool = False,
+         actor: str = HUMAN) -> dict:
+    """Human only (the CLI): remove grants. Strict mode denies by default, so
+    removing a grant is all it takes."""
+    _check_broadcast_args(b, one_way, broadcast)
+    with _db() as con:
+        if broadcast:
+            _check_name(con, a)
+            gone = con.execute("DELETE FROM identity_capabilities WHERE identity=? AND "
+                               "capability='broadcast'", (a,)).rowcount
+            _core_audit(con, actor, "deny", f"{a}->all", detail="" if gone else "had no grant")
+            return {"removed": [f"{a}->all"] if gone else []}
+        done = []
+        for x, y in _directions(con, a, b, one_way):
+            gone = con.execute("DELETE FROM message_grants WHERE sender=? AND recipient=?",
+                               (x, y)).rowcount
+            _core_audit(con, actor, "deny", f"{x}->{y}", detail="" if gone else "had no grant")
+            if gone:
+                done.append(f"{x}->{y}")
+    return {"removed": done}
+
+
+def list_grants() -> dict:
+    with _db() as con:
+        return {
+            "strict": _setting(con, "strict_mode") or "unset",
+            "grants": _rows(con.execute(
+                "SELECT sender, recipient, thread, source, granted_at FROM message_grants "
+                "ORDER BY sender, recipient, thread")),
+            "broadcast": [r[0] for r in con.execute(
+                "SELECT identity FROM identity_capabilities WHERE capability='broadcast' "
+                "ORDER BY identity")],
+        }
+
+
+def list_core_audit(limit: int = 50) -> list[dict]:
+    with _db() as con:
+        rows = _rows(con.execute("SELECT * FROM core_audit ORDER BY id DESC LIMIT ?",
+                                 (max(1, min(limit, 1000)),)))
+    return rows[::-1]
+
+
+def _missing_grants(con, sender: str, recipients: list[str], thread: str) -> list[str]:
+    """The pairs that stop this message in strict mode, as the human's fix."""
+    if _class_of(con, sender) == "owner":
+        return []
+    missing = []
+    for r in recipients:
+        if r == "all":
+            if "broadcast" not in _capabilities(con, sender):
+                missing.append(f"relay allow {sender} --broadcast")
+        elif r != sender and _class_of(con, r) != "owner" and not con.execute(
+                "SELECT 1 FROM message_grants WHERE sender=? AND recipient=? "
+                "AND thread IN ('', ?)", (sender, r, thread)).fetchone():
+            missing.append(f"relay allow {sender} {r}")
+    return list(dict.fromkeys(missing))  # a recipient named twice gets one hint
+
+
 # ---------------------------------------------------------------- messages
 
-def send_message(agent: str, to: str, body: str, thread: str = "general") -> dict:
+def send_message(agent: str, to: str, body: str, thread: str = "general",
+                 verified: bool = False) -> dict:
+    """verified: the sender's name came from an invite (set by the server, never
+    by the caller), or the human's own CLI. In strict mode only verified
+    identities may send, and nobody unverified may ever send as the human."""
     recipients = [r.strip() for r in to.split(",") if r.strip()]
     if not recipients:
         raise RelayError("'to' needs an agent name, a comma list, or 'all'.")
+    if agent == HUMAN and not verified:
+        raise RelayError("Only the human's own relay CLI can send as 'human'.")
+    refused = None
     with _db() as con:
-        if agent != HUMAN:
-            _require_current_brief(con, agent)
-        known = {r["name"] for r in con.execute("SELECT name FROM agents")}
-        unknown = [r for r in recipients if r not in known | {"all", HUMAN}]
-        if unknown:
-            raise RelayError(f"Unknown recipient(s): {unknown}. See list_agents.")
-        cur = con.execute(
-            "INSERT INTO messages (sender, recipients, thread, body, created_at) "
-            "VALUES (?,?,?,?,?)",
-            (agent, ",".join(recipients), thread, body, now()))
+        strict = _setting(con, "strict_mode") == "on"
+        if strict and not verified:
+            refused = ("This relay is in strict mode: sending needs your own invite. "
+                       "Connect with your invite URL (the human creates one with "
+                       "relay invite <name>), then retry.")
+            _core_audit(con, agent, "message_refused", ",".join(recipients), "refused",
+                        "unverified sender", verified=False)
+        else:
+            if agent != HUMAN:
+                _require_current_brief(con, agent)
+            known = {r["name"] for r in con.execute("SELECT name FROM agents")}
+            unknown = [r for r in recipients if r not in known | {"all", HUMAN}]
+            if unknown:
+                raise RelayError(f"Unknown recipient(s): {unknown}. See list_agents.")
+            missing = _missing_grants(con, agent, recipients, thread) if strict else []
+            if missing:
+                refused = ("This relay is in strict mode and the human hasn't allowed "
+                           "this message, so nothing was sent (not even to the allowed "
+                           "recipients). Ask the human to run: " + "; ".join(missing))
+                _core_audit(con, agent, "message_refused", ",".join(recipients), "refused",
+                            "; ".join(missing))
+            else:
+                cur = con.execute(
+                    "INSERT INTO messages (sender, recipients, thread, body, created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (agent, ",".join(recipients), thread, body, now()))
+    if refused:
+        raise RelayError(refused)
     return {"sent": cur.lastrowid, "thread": thread, "to": recipients}
 
 

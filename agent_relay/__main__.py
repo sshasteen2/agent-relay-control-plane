@@ -15,7 +15,12 @@
   python -m agent_relay proposals [--close ID]        brief change proposals
   python -m agent_relay claims [--release RESOURCE]   see or force-release claims
   python -m agent_relay hosts                         machines, whether they're up, their agents
-  python -m agent_relay audit [-n N]                  recent control-plane actions
+  python -m agent_relay audit [-n N]                  recent control-plane and matrix actions
+  python -m agent_relay strict [on|off]               show or set strict mode (the messaging matrix)
+  python -m agent_relay allow <a> <b> [--one-way]     let a and b message each other (or only a -> b)
+  python -m agent_relay allow <a> --broadcast         let a message 'all'
+  python -m agent_relay deny <a> <b> [--one-way]      remove those grants (also: deny <a> --broadcast)
+  python -m agent_relay grants                        the matrix: grants and who may broadcast
   python -m agent_relay forget-host <host>            remove a host and revoke its host invite
 """
 import argparse
@@ -102,6 +107,15 @@ def main() -> None:
     s.add_argument("-n", type=int, default=30)
     s = sub.add_parser("forget-host")
     s.add_argument("host")
+    s = sub.add_parser("strict")
+    s.add_argument("state", nargs="?", choices=core.STRICT_STATES)
+    for verb in ("allow", "deny"):
+        s = sub.add_parser(verb)
+        s.add_argument("a")
+        s.add_argument("b", nargs="?", default="")
+        s.add_argument("--one-way", action="store_true", help="only a -> b")
+        s.add_argument("--broadcast", action="store_true", help="a -> all")
+    sub.add_parser("grants")
     a = p.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -133,9 +147,9 @@ def main() -> None:
             print(f"{t['thread']:<20} {t['messages']:>4} msgs  last {t['last_message']}  "
                   f"({t['participants']})")
     elif a.cmd == "say":
-        print(core.send_message(core.HUMAN, a.to, a.message, a.thread))
+        print(core.send_message(core.HUMAN, a.to, a.message, a.thread, verified=True))
     elif a.cmd == "nudge":
-        sent = core.send_message(core.HUMAN, a.to, a.message, a.thread)
+        sent = core.send_message(core.HUMAN, a.to, a.message, a.thread, verified=True)
         targets = None if a.to == "all" else set(sent["to"])
         awake, asleep = [], []
         for ag in core.list_agents():
@@ -197,9 +211,41 @@ def main() -> None:
                 print(f"       {r['agent']:<18} {r['state']:<20} {r['harness'] or ''}  "
                       f"last active {_ago(r['last_seen'])}")
     elif a.cmd == "audit":
-        for e in hosts.list_audit(a.n):
-            print(f"[{e['at']}] {e['actor']} {e['action']} (tier {e['tier']}) "
-                  f"{e['target']} {e['result']} {e['detail']}".rstrip())
+        rows = [(e["at"], f"(tier {e['tier']})", e) for e in hosts.list_audit(a.n)]
+        rows += [(e["at"], "(matrix)", e) for e in core.list_core_audit(a.n)]
+        for at, kind, e in sorted(rows, key=lambda r: r[0])[-a.n:]:
+            print(f"[{at}] {e['actor']} {e['action']} {kind} "
+                  f"{e['target'] or ''} {e['result']} {e['detail'] or ''}".rstrip())
+    elif a.cmd == "strict":
+        if a.state:
+            r = core.set_strict(a.state == "on")
+            print(f"Strict mode is {r['strict']}." + ("" if r["changed"] else " (unchanged)"))
+            for line in core.carried_lines(r["carried_over"]):
+                print(line)
+        else:
+            state = core.strict_mode()
+            print(f"Strict mode: {state}" + (" (serve --public will turn it on)"
+                                             if state == "unset" else ""))
+    elif a.cmd in ("allow", "deny"):
+        fn = core.allow if a.cmd == "allow" else core.deny
+        try:
+            r = fn(a.a, a.b, one_way=a.one_way, broadcast=a.broadcast)
+        except core.RelayError as e:
+            sys.exit(str(e))
+        done = r.get("allowed", r.get("removed"))
+        print((("Allowed: " if a.cmd == "allow" else "Removed: ") + ", ".join(done))
+              if done else "Nothing to remove.")
+        if core.strict_mode() != "on":
+            print("Note: strict mode isn't on, so grants aren't enforced yet (relay strict on).")
+    elif a.cmd == "grants":
+        g = core.list_grants()
+        print(f"Strict mode: {g['strict']}. The human is always reachable both ways.")
+        for r in g["grants"]:
+            scope = f" (thread {r['thread']})" if r["thread"] else ""
+            print(f"  {r['sender']} -> {r['recipient']}{scope}  [{r['source']}]")
+        if not g["grants"]:
+            print("  No grants yet.")
+        print("May broadcast: " + (", ".join(g["broadcast"]) or "only the human"))
     elif a.cmd == "forget-host":
         print(f"Forgot {a.host} and revoked its host invite. To bring it back: "
               f"relay invite {a.host} --host" if hosts.forget_host(a.host)

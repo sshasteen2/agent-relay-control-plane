@@ -60,6 +60,12 @@ def _me(ctx: Context | None, agent: str) -> str:
     return _resolve(headers.get(IDENTITY_HEADER) if headers else None, agent)
 
 
+def _verified(ctx: Context | None) -> bool:
+    """True only when the caller's name came from an invite (IdentityGate set it)."""
+    headers = ctx.headers if ctx is not None else None
+    return bool(headers and headers.get(IDENTITY_HEADER))
+
+
 def _call(fn, **kwargs):
     try:
         return fn(**kwargs)
@@ -103,7 +109,8 @@ def send_message(ctx: Context, to: str, body: str, thread: str = "general",
                  agent: str = "") -> dict:
     """Send a message. to: an agent name, a comma list, 'all', or 'human'.
     thread: a topic name to keep conversations apart (see list_threads)."""
-    return _call(lambda: core.send_message(_me(ctx, agent), to, body, thread))
+    return _call(lambda: core.send_message(_me(ctx, agent), to, body, thread,
+                                           verified=_verified(ctx)))
 
 
 @mcp.tool()
@@ -286,6 +293,9 @@ async def api_call(request: Request):
         if "agent" in params:
             args["agent"] = _resolve(request.headers.get(IDENTITY_HEADER),
                                      args.get("agent", ""))
+        if "verified" in params:
+            # Only the invite decides; whatever the body said is overwritten.
+            args["verified"] = bool(request.headers.get(IDENTITY_HEADER))
         if "host" in params:
             args["host"] = _host_only(request.headers.get(IDENTITY_HEADER),
                                       args.get("host", ""))
@@ -389,8 +399,16 @@ def serve_http(host: str, port: int, public: bool = False) -> None:
             enable_dns_rebinding_protection=False))
     else:
         app = mcp.streamable_http_app(host=host)
+    if public:  # internet exposure turns strict mode on, unless the human chose
+        strict = core.set_strict(True, actor="relay", only_if_unset=True, actor_class="relay")
+        if strict["changed"]:
+            print("Strict mode is now on (first --public start). Agents message only "
+                  "the pairs the human allows: relay allow <a> <b>.")
+            for line in core.carried_lines(strict["carried_over"]):
+                print(line)
     mode = "PUBLIC (invite-only)" if public else "local only"
-    print(f"Agent relay on http://{host}:{port}  [{mode}]  MCP: /mcp   REST: /api")
+    print(f"Agent relay on http://{host}:{port}  [{mode}]  strict mode: "
+          f"{core.strict_mode()}  MCP: /mcp   REST: /api")
 
     import threading
     stop = threading.Event()

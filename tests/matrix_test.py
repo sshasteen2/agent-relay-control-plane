@@ -1,0 +1,284 @@
+"""The messaging matrix (#8, phase 1) against a running local relay.
+
+  RELAY_DB=<same db as the relay> python tests/matrix_test.py [http://127.0.0.1:8765]
+
+Turns strict mode on and off in the relay's database and creates throwaway
+agents and invites, so run it against a test relay (tests/run_all.py does).
+It puts the strict-mode setting back to unset at the end.
+"""
+import asyncio
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+from mcp.client.client import Client
+
+sys.path.insert(0, ".")
+from agent_relay import core  # noqa: E402
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
+RUN = uuid.uuid4().hex[:6]
+A, B, C = f"mx-a-{RUN}", f"mx-b-{RUN}", f"mx-c-{RUN}"
+H = core.HUMAN
+
+
+def http(path, body=None):
+    req = urllib.request.Request(BASE + path, json.dumps(body or {}).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+
+def data(result):
+    sc = getattr(result, "structured_content", None)
+    if sc:
+        return sc.get("result", sc) if isinstance(sc, dict) else sc
+    return json.loads(result.content[0].text)
+
+
+def check(label, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + label + (f"  -> {detail}" if not cond else ""))
+    if not cond:
+        check.failed = True
+check.failed = False
+
+
+def send(sender, to, verified=True, thread="general"):
+    """core.send_message, returning the refusal text instead of raising."""
+    try:
+        core.send_message(sender, to, f"test {RUN}", thread, verified=verified)
+        return "sent"
+    except core.RelayError as e:
+        return str(e)
+
+
+def messages():
+    with core._db() as con:
+        return con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+
+
+def grants():
+    return {(g["sender"], g["recipient"], g["thread"]): g["source"]
+            for g in core.list_grants()["grants"] if RUN in g["sender"]}
+
+
+def audit(action):
+    return [e for e in core.list_core_audit(1000) if e["action"] == action
+            and (RUN in (e["target"] or "") or RUN in (e["actor"] or ""))]
+
+
+async def main():
+    # Start from "strict mode never chosen", as on a fresh install.
+    with core._db() as con:
+        con.execute("DELETE FROM core_settings WHERE key IN ('strict_mode', 'strict_first_on_at')")
+    check("strict mode starts unset", core.strict_mode() == "unset", core.strict_mode())
+    # Reads must not need the write lock: hold it elsewhere and read.
+    writer = sqlite3.connect(core.DB_PATH, timeout=1)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        started = time.monotonic()
+        core.list_agents()
+        check("a read works while another connection holds the write lock",
+              time.monotonic() - started < 5)
+    except sqlite3.OperationalError as e:
+        check("a read works while another connection holds the write lock", False, repr(e))
+    finally:
+        writer.rollback()
+        writer.close()
+
+    for name in (A, B, C):
+        core.register(name, harness="test")
+    with core._db() as con:
+        con.execute("UPDATE agents SET brief_seen=? WHERE name IN (?,?,?)",
+                    (core.brief_version(), A, B, C))
+        # An unregistered sender in the history must not be carried over.
+        con.execute("INSERT INTO messages (sender, recipients, thread, body, created_at) "
+                    "VALUES (?,?,?,?,?)", (f"ghost-{RUN}", A, "general", "x", core.now()))
+
+    # History before strict mode: direct (A->B), a named list (B->A,C), a
+    # broadcast (C->all), messages with the human, all while strict is unset.
+    check("unset: anyone can message anyone", send(A, B) == "sent" and send(B, f"{A},{C}") == "sent"
+          and send(C, "all") == "sent" and send(C, H) == "sent" and send(H, C) == "sent")
+    check("unset: unverified senders still work (local mode as today)",
+          send(A, C, verified=False) == "sent")
+
+    # The human allows A <-> B before strict mode is ever on: that stays theirs.
+    core.allow(A, B)
+
+    # serve --public turns strict mode on only when it's unset.
+    r = core.set_strict(True, actor="relay", only_if_unset=True, actor_class="relay")
+    pairs = [p for p in r["carried_over"] if RUN in p[0]]
+    check("--public turns strict mode on the first time", r["strict"] == "on" and r["changed"], r)
+    check("carry-over: direct and named-list pairs, not broadcasts, the human, "
+          "unregistered senders, or pairs the human already allowed",
+          pairs == [[A, C], [B, C]], pairs)
+    g = grants()
+    check("carried-over pairs are granted both ways, marked carried_over",
+          all(g.get((x, y, "")) == "carried_over" for x, y in
+              ((A, C), (C, A), (B, C), (C, B))), g)
+    check("a grant made before strict mode stays the human's",
+          g.get((A, B, "")) == "human" and g.get((B, A, "")) == "human", g)
+    check("carry-over is audited once per new direction", len(audit("carried_over")) == 4,
+          audit("carried_over"))
+    lines = core.carried_lines(r["carried_over"])
+    check("carried pairs are shown for review, without the human's own grant",
+          any(f"{A} <-> {C}" in line for line in lines) and "relay deny" in lines[-1]
+          and not any(f"{A} <-> {B}" in line for line in lines), lines)
+    r = core.set_strict(True, actor="relay", only_if_unset=True, actor_class="relay")
+    check("--public again changes nothing", r == {"strict": "on", "changed": False,
+                                                    "carried_over": []}, r)
+
+    # Off, more talk, on again: nothing new is carried over.
+    core.deny(A, C)
+    core.set_strict(False)
+    check("the human can turn it off", core.strict_mode() == "off")
+    r = core.set_strict(True, actor="relay", only_if_unset=True)
+    check("--public never overrides the human's 'off'", core.strict_mode() == "off" and
+          not r["changed"], r)
+    check("off: unallowed pair can talk", send(A, C) == "sent")
+    r = core.set_strict(True)
+    check("turning it back on carries nothing new over",
+          r["changed"] and r["carried_over"] == [] and (A, C, "") not in grants(), (r, grants()))
+
+    # The check, strict mode on.
+    n = messages()
+    err = send(A, B, verified=False)
+    check("strict: unverified sender refused", "strict mode" in err and "invite" in err, err)
+    refused = audit("message_refused")
+    check("strict: unverified refusal audited with no actor class",
+          refused and refused[-1]["detail"] == "unverified sender"
+          and refused[-1]["actor_class"] is None, refused[-1:])
+    check("strict: allowed pair (carried over) can talk", send(A, B) == "sent")
+    err = send(A, C)
+    check("strict: pair without a grant refused, with the human's fix",
+          f"relay allow {A} {C}" in err, err)
+    check("strict: refusal audited", audit("message_refused")[-1]["detail"] == f"relay allow {A} {C}",
+          audit("message_refused")[-1:])
+    err = send(A, f"{C},{C}")
+    check("a recipient named twice gets one hint", err.count(f"relay allow {A} {C}") == 1, err)
+    err = send(A, f"{B},{C}")
+    check("strict: a list with one unallowed recipient is refused as a whole",
+          "nothing was sent" in err and f"relay allow {A} {C}" in err, err)
+    check("strict: refused messages are not stored", messages() == n + 1, (messages(), n))
+
+    core.allow(A, C)
+    check("allow is two-way", send(A, C) == "sent" and send(C, A) == "sent")
+    check("an explicit allow is marked human", grants()[(A, C, "")] == "human", grants())
+    core.deny(A, C)
+    core.allow(C, A, one_way=True)
+    check("--one-way allows one direction only",
+          send(C, A) == "sent" and f"relay allow {A} {C}" in send(A, C))
+    check("deny removes the grant", core.deny(C, A, one_way=True)["removed"] == [f"{C}->{A}"]
+          and f"relay allow {C} {A}" in send(C, A))
+
+    check("strict: broadcast needs its own grant", f"relay allow {A} --broadcast" in send(A, "all"))
+    check("a broadcast grant doesn't come from pair grants", f"relay allow {B} --broadcast" in
+          send(B, f"{A},all"))
+    core.allow(A, broadcast=True)
+    check("allow --broadcast lets it message all", send(A, "all") == "sent")
+    core.deny(A, broadcast=True)
+    check("deny --broadcast takes it back", "--broadcast" in send(A, "all"))
+
+    check("the human is always reachable", send(C, H) == "sent")
+    check("the human can message anyone and broadcast", send(H, C) == "sent" and
+          send(H, "all") == "sent")
+    with core._db() as con:
+        con.execute("INSERT INTO message_grants VALUES (?,?,?,?,?)",
+                    (C, B, f"side-{RUN}", core.now(), "human"))
+        con.execute("DELETE FROM message_grants WHERE sender=? AND recipient=? AND thread=''",
+                    (C, B))
+    check("a thread-scoped grant (reserved column) allows only that thread",
+          send(C, B, thread=f"side-{RUN}") == "sent" and f"relay allow {C} {B}" in send(C, B))
+
+    owner = f"mx-owner-{RUN}"
+    with core._db() as con:
+        con.execute("INSERT INTO identity_classes VALUES (?, 'owner')", (owner,))
+    bad_calls = [((A, H), {}), ((A, A), {}), (("all", A), {}), ((A, owner), {}),
+                 ((A, B), {"broadcast": True}), ((A,), {"broadcast": True, "one_way": True}),
+                 ((A,), {})]
+    for args, kw in bad_calls:
+        for fn in (core.allow, core.deny):
+            try:
+                fn(*args, **kw)
+                check(f"{fn.__name__}{args} {kw} refused", False)
+            except core.RelayError:
+                check(f"{fn.__name__}{args} {kw} refused", True)
+    with core._db() as con:
+        con.execute("DELETE FROM identity_classes WHERE identity=?", (owner,))
+    check("a refused --broadcast call granted nothing",
+          A not in core.list_grants()["broadcast"], core.list_grants()["broadcast"])
+    cli = subprocess.run([sys.executable, "-m", "agent_relay", "allow", A, B, "--broadcast"],
+                         env=os.environ, capture_output=True, text=True)
+    check("CLI: allow <a> <b> --broadcast is refused, not half-done",
+          cli.returncode != 0 and "--broadcast" in cli.stderr
+          and A not in core.list_grants()["broadcast"], (cli.returncode, cli.stderr))
+    cli = subprocess.run([sys.executable, "-m", "agent_relay", "deny", A, "--broadcast",
+                          "--one-way"], env=os.environ, capture_output=True, text=True)
+    check("CLI: --broadcast with --one-way is refused", cli.returncode != 0, cli.stderr)
+
+    # Over the server: verified comes from the invite, never from the caller.
+    ta = core.create_invite(A)
+    code, r = http("/api/send_message", {"agent": A, "to": B, "body": "x"})
+    check("REST without an invite is refused in strict mode", code == 400 and
+          "strict mode" in r["error"], (code, r))
+    code, r = http("/api/send_message", {"agent": A, "to": B, "body": "x", "verified": True})
+    check("REST can't claim verified: true without an invite", code == 400 and
+          "strict mode" in r["error"], (code, r))
+    code, r = http(f"/a/{ta}/api/send_message", {"to": B, "body": "x", "verified": False})
+    check("REST with an invite is verified whatever the body says", code == 200 and r["sent"],
+          (code, r))
+    code, r = http(f"/a/{ta}/api/send_message", {"to": C, "body": "x"})
+    check("REST with an invite still needs a grant", code == 400 and
+          f"relay allow {A} {C}" in r["error"], (code, r))
+    async with Client(f"{BASE}/a/{ta}/mcp") as a, Client(f"{BASE}/mcp") as anon:
+        r = data(await a.call_tool("send_message", {"to": B, "body": "x"}))
+        check("MCP with an invite is verified", r.get("sent"), r)
+        r = data(await a.call_tool("send_message", {"to": C, "body": "x"}))
+        check("MCP with an invite still needs a grant", f"relay allow {A} {C}" in r.get("error", ""), r)
+        r = data(await anon.call_tool("send_message", {"agent": A, "to": B, "body": "x"}))
+        check("MCP without an invite is refused in strict mode", "strict mode" in r.get("error", ""), r)
+
+    # Nobody unverified sends as the human, strict mode or not.
+    core.set_strict(False)
+    check("the core refuses an unverified 'human' sender even with strict mode off",
+          "relay CLI" in send(H, A, verified=False))
+
+    # An older relay (no matrix) still runs on this database, and fails open.
+    con = sqlite3.connect(core.DB_PATH)
+    try:
+        con.executescript("""
+            CREATE TABLE IF NOT EXISTS agents (name TEXT PRIMARY KEY, role TEXT, harness TEXT,
+                brief_seen TEXT, joined_at TEXT, last_seen TEXT);
+            CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender TEXT, recipients TEXT, thread TEXT, body TEXT, created_at TEXT);""")
+        con.execute("INSERT INTO messages (sender, recipients, thread, body, created_at) "
+                    "VALUES (?,?,?,?,?)", (A, C, "general", "old relay", core.now()))
+        con.commit()
+        check("an older relay runs on the matrix tables (and doesn't enforce them)", True)
+    except sqlite3.Error as e:
+        check("an older relay runs on the matrix tables", False, repr(e))
+    finally:
+        con.close()
+
+    actions = {e["action"] for e in core.list_core_audit(1000)}
+    check("the core audit has grants, denials, strict changes and refusals",
+          {"allow", "deny", "strict_on", "strict_off", "carried_over",
+           "message_refused"} <= actions, actions)
+
+    core.revoke_invite(A)
+    with core._db() as con:
+        con.execute("DELETE FROM core_settings WHERE key IN ('strict_mode', 'strict_first_on_at')")
+    print("\nALL PASSED" if not check.failed else "\nSOME CHECKS FAILED")
+    sys.exit(1 if check.failed else 0)
+
+
+asyncio.run(main())

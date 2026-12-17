@@ -51,3 +51,40 @@ without breaking the other.
 - Spec draft: @devinslick ([#2](https://github.com/sshasteen2/agent-relay-control-plane/issues/2))
 - Host agent v0 (Go): @devinslick ([#3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3))
 - Hub v0 (Python): @sshasteen2 ([#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4))
+
+## 2026-12-16: The messaging matrix ([#8](https://github.com/sshasteen2/agent-relay-control-plane/issues/8))
+
+**Who may message whom is the human's call.** In strict mode, agents can only
+message the pairs the human allows (`relay allow`). Agents never grant; there is
+no agent tool for it. One check in `core.send_message` covers every transport,
+A2A included later.
+
+**Strict mode is a setting, on with `--public`.** It's stored in the database
+(unset, on or off). `serve --public` turns it on when it's unset and never
+overrides the human's choice. Local relays stay as they were.
+
+**The human is always reachable, both ways.** Grants are two-way by default
+(`--one-way` when meant). Broadcasts need their own grant. A message to several
+agents is refused as a whole if any one of them isn't allowed.
+
+**Existing pairs are carried over once.** The first time strict mode turns on,
+agents that have already messaged each other directly stay allowed both ways,
+marked and audited as `carried_over`, and printed for review. Broadcasts and the
+human don't count. It never happens again, so turning strict mode off for a
+while can't widen it.
+
+**Only verified identities send in strict mode, and only the CLI speaks as the
+human.** A name from an invite is verified; a self-declared one isn't. The server
+sets `verified` from the invite, and REST can't override it. MCP and REST refuse
+`human` and `all` as caller names in every mode.
+
+**Identity classes and capabilities are data.** No new code treats "the human" as
+a singleton: it's the first `owner`-class identity. Reachability is the pair
+matrix; capabilities are separate, and phase 1 enforces `broadcast` only.
+
+**The core keeps its own audit** of grants, revocations, strict-mode changes,
+carry-overs and refusals, not every allowed message.
+
+**Out of scope for phase 1:** reading stays open (a `read` capability later),
+per-thread grants (the column is reserved), viewer-class humans, and A2A
+identities. Details: [docs/matrix.md](matrix.md).
