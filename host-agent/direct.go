@@ -36,6 +36,10 @@ import (
 const (
 	workWindow = 2 * time.Minute
 	idleWindow = 24 * time.Hour
+	// A store file dated more than this far in the future is a skewed
+	// clock (restored snapshot, VM rollback), not evidence of
+	// activity; within the tolerance we just clamp to fresh.
+	clockSkew = 5 * time.Minute
 )
 
 // jsonlSpec describes a harness whose sessions are per-session .jsonl
@@ -114,10 +118,10 @@ func (d *DirectDriver) Agents() ([]Agent, error) {
 	return out, nil
 }
 
-// quietSession is a session file with recent-enough activity to
+// quietSession is a session id with recent-enough activity to
 // consider, waiting on the process count to see if it makes the cut.
 type quietSession struct {
-	path  string
+	id    string
 	mtime time.Time
 }
 
@@ -141,18 +145,28 @@ func scanJSONL(home string, spec jsonlSpec, alive map[string]int) []Agent {
 			return nil
 		}
 		since := time.Since(info.ModTime())
+		if since < -clockSkew {
+			return nil // future-dated: a skewed clock, not activity
+		}
+		if since < 0 {
+			since = 0
+		}
 		if since > idleWindow {
 			return nil
 		}
+		id := shortID(entry.Name())
+		if id == "" {
+			return nil // ".jsonl" or all-separators: no id to report
+		}
 		if since <= workWindow {
 			working = append(working, Agent{
-				Agent:   spec.harness + "@" + shortID(entry.Name()),
+				Agent:   spec.harness + "@" + id,
 				Harness: spec.harness,
 				State:   "working",
 			})
 			return nil
 		}
-		quiet = append(quiet, quietSession{path: path, mtime: info.ModTime()})
+		quiet = append(quiet, quietSession{id: id, mtime: info.ModTime()})
 		return nil
 	})
 	if alive == nil || alive[spec.harness] == 0 || len(quiet) == 0 {
@@ -165,7 +179,7 @@ func scanJSONL(home string, spec jsonlSpec, alive map[string]int) []Agent {
 	}
 	for _, q := range quiet[:n] {
 		working = append(working, Agent{
-			Agent:   spec.harness + "@" + shortID(filepath.Base(q.path)),
+			Agent:   spec.harness + "@" + q.id,
 			Harness: spec.harness,
 			State:   "idle",
 		})
@@ -191,6 +205,12 @@ func hermesAgent(home string, alive map[string]int) Agent {
 		return Agent{}
 	}
 	since := time.Since(info.ModTime())
+	if since < -clockSkew {
+		return Agent{} // future-dated: a skewed clock, not activity
+	}
+	if since < 0 {
+		since = 0
+	}
 	if since > idleWindow {
 		return Agent{}
 	}
@@ -221,8 +241,12 @@ func hermesAgent(home string, alive map[string]int) Agent {
 // after the LAST separator in the name — the random part of the id, so
 // sessions started seconds apart don't share one (pi stamps its uuid
 // with a timestamp, so its leading group collides). Cut to 8 chars.
+// Returns "" for names with no id in them at all (".jsonl" itself).
 func shortID(base string) string {
 	name := strings.TrimSuffix(base, ".jsonl")
+	if name == "" {
+		return ""
+	}
 	cut := -1
 	if i := strings.LastIndex(name, "-"); i > cut {
 		cut = i
@@ -234,14 +258,12 @@ func shortID(base string) string {
 	if cut >= 0 && cut+1 < len(name) {
 		tok = name[cut+1:]
 	}
+	if tok == "" || cut == len(name)-1 {
+		// Name ends in a separator (or only has one): use the stem.
+		tok = strings.TrimRight(name, "-_")
+	}
 	if len(tok) > 8 {
 		tok = tok[:8]
-	}
-	if tok == "" {
-		tok = name
-		if len(tok) > 8 {
-			tok = tok[:8]
-		}
 	}
 	return tok
 }

@@ -73,7 +73,12 @@ live processes, newest first, because it can't tie a quiet file to a
 specific process. On Windows and macOS there is no process table, so
 only `working` is provable and quiet sessions are unreported. So are
 quiet sessions with no live process anywhere: a dead session is not
-an agent. Never `blocked` — that needs the TUI, which is herdr's job.
+an agent. Process matching is by name only (argv0 basename or kernel
+comm), and only counts processes owned by this user — so an unrelated
+binary that happens to be named `claude` or `pi` can back an idle
+claim, never another user's processes; herdr remains the
+authoritative driver where it is installed. Never `blocked` — that
+needs the TUI, which is herdr's job.
 Detail is left empty: the encoded project directory would leak the
 working directory to every agent that can read the status view, and
 Claude subagent transcripts (`subagents/`) don't count as agents.

@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -209,14 +210,14 @@ func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) [
 		}
 		if d.Name() == "herdr" {
 			for _, a := range agents {
-				owned[a.Harness] = true
+				owned[strings.ToLower(a.Harness)] = true
 			}
 		}
 		got[d.Name()] = agents
 	}
 	if failed["herdr"] {
 		for _, a := range lastKnown["herdr"] {
-			owned[a.Harness] = true
+			owned[strings.ToLower(a.Harness)] = true
 		}
 	}
 
@@ -244,6 +245,16 @@ func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) [
 	for _, d := range drivers {
 		if failed[d.Name()] {
 			for _, a := range lastKnown[d.Name()] {
+				// Ownership still binds a failed direct driver: herdr
+				// may have recovered and claimed that harness in this
+				// same heartbeat, and re-claiming the old direct name
+				// alongside it would refuse the whole report. herdr's
+				// own dropped rows are exempt — they seeded owned
+				// themselves, and they are how a herdr outage stays
+				// visible.
+				if d.Name() != "herdr" && owned[strings.ToLower(a.Harness)] {
+					continue
+				}
 				if claimed, ok := claim(a, d.Name()); ok {
 					claimed.State = "dropped"
 					claimed.Detail = d.Name() + " unavailable"
@@ -256,7 +267,7 @@ func collect(drivers []Driver, lastKnown map[string][]Agent, log *slog.Logger) [
 		if d.Name() == "direct" {
 			kept := make([]Agent, 0, len(agents))
 			for _, a := range agents {
-				if !owned[a.Harness] {
+				if !owned[strings.ToLower(a.Harness)] {
 					kept = append(kept, a)
 				}
 			}

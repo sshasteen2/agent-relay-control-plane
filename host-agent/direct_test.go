@@ -74,11 +74,40 @@ func TestScanJSONLStates(t *testing.T) {
 	if got["claude@000000aa"] != "idle" || got["claude@000000bb"] != "idle" {
 		t.Errorf("the two newest quiet sessions should be idle, got %v", got)
 	}
-	if _, ok := got["claude@00000003"]; ok {
+	if _, ok := got["claude@000000cc"]; ok {
 		t.Errorf("only 2 live processes: the third quiet session must not be idle, got %v", got)
 	}
 	if len(out) != 3 {
 		t.Errorf("subagent transcript should not be an agent; got %d rows: %v", len(out), out)
+	}
+}
+
+func TestScanJSONLClockAndWindow(t *testing.T) {
+	home := t.TempDir()
+	past := filepath.Join(home, ".claude/projects/p/old00000-1111-2222-3333-444455556666.jsonl")
+	touch(t, past, 25*time.Hour)
+	// The 24h idleWindow must gate candidates: without the check, a
+	// dead-but-recently-alive session could still be capped in as
+	// idle by a live process count.
+	if out := scanJSONL(home, jsonlStores["claude"], map[string]int{"claude": 5}); len(out) != 0 {
+		t.Fatalf("a session quiet past idleWindow must be unreported, got %v", out)
+	}
+	// A file dated far in the future is a skewed clock, not activity.
+	future := filepath.Join(home, ".claude/projects/p/fresh0000-1111-2222-3333-444455556666.jsonl")
+	stamp := time.Now().Add(time.Hour)
+	if err := os.WriteFile(future, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(future, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if out := scanJSONL(home, jsonlStores["claude"], nil); len(out) != 0 {
+		t.Fatalf("future-dated store file must be unreported, got %v", out)
+	}
+	// Ids the store can't name don't become empty agent names.
+	touch(t, filepath.Join(home, ".claude/projects/p/.jsonl"), 30*time.Second)
+	if out := scanJSONL(home, jsonlStores["claude"], nil); len(out) != 0 {
+		t.Fatalf("an unnamed session file must not become claude@, got %v", out)
 	}
 }
 
@@ -198,6 +227,154 @@ func TestCollectOwnershipSurvivesHerdrFailure(t *testing.T) {
 	}
 	if _, ok := states["claude@aaaa1111"]; ok {
 		t.Errorf("direct claude must stay silent while herdr owns claude, got %v", states)
+	}
+}
+
+func TestCollectFailedDirectDefersToRecoveredHerdr(t *testing.T) {
+	// Regression: herdr recovers in the same heartbeat the direct
+	// driver fails. The stale direct row must NOT claim its old name
+	// — the hub refuses heartbeats carrying the same session twice.
+	herdr := &fakeDriver{name: "herdr", agents: []Agent{
+		{Agent: "t-claude", Harness: "claude", State: "working", Detail: "w1:p2"},
+	}}
+	direct := &fakeDriver{name: "direct", err: errStatic("home unset")}
+	lastKnown := map[string][]Agent{
+		"herdr":  {{Agent: "t-claude", Harness: "claude", State: "dropped", Detail: "herdr unavailable"}},
+		"direct": {{Agent: "claude@aaaa1111", Harness: "claude", State: "working"}},
+	}
+	out := collect([]Driver{herdr, direct}, lastKnown, testLogger())
+	names := map[string]string{}
+	for _, a := range out {
+		names[a.Agent] = a.State
+	}
+	if names["claude@aaaa1111"] != "" {
+		t.Errorf("failed direct row must yield to herdr's recovered ownership, got %v", names)
+	}
+	if names["t-claude"] != "working" {
+		t.Errorf("herdr's live agent must pass through, got %v", names)
+	}
+	if len(out) != 1 {
+		t.Errorf("exactly one claude row should ship, got %v", out)
+	}
+}
+
+func TestCollectFailedHerdrStaysVisible(t *testing.T) {
+	// herdr's dropped rows seed owned themselves; they must survive
+	// their own ownership or a herdr outage would silently vanish.
+	herdr := &fakeDriver{name: "herdr", err: errStatic("socket gone")}
+	direct := &fakeDriver{name: "direct", agents: []Agent{
+		{Agent: "hermes@thishost", Harness: "hermes", State: "working"},
+	}}
+	lastKnown := map[string][]Agent{
+		"herdr": {{Agent: "t-claude", Harness: "claude", State: "idle", Detail: "w1:p2"}},
+	}
+	out := collect([]Driver{herdr, direct}, lastKnown, testLogger())
+	got := map[string]string{}
+	for _, a := range out {
+		got[a.Agent] = a.State
+	}
+	if got["t-claude"] != "dropped" {
+		t.Errorf("failed herdr's agent must stay dropped-visible, got %v", got)
+	}
+	if _, ok := got["hermes@thishost"]; !ok {
+		t.Errorf("unowned hermes must survive, got %v", got)
+	}
+}
+
+func TestCollectHarnessCaseInsensitive(t *testing.T) {
+	// Harness names compare case-insensitively: a herdr reporting
+	// "Claude" still owns direct's "claude" rows.
+	herdr := &fakeDriver{name: "herdr", agents: []Agent{
+		{Agent: "t-claude", Harness: "Claude", State: "idle", Detail: "w1:p2"},
+	}}
+	direct := &fakeDriver{name: "direct", agents: []Agent{
+		{Agent: "claude@aaaa1111", Harness: "claude", State: "working"},
+	}}
+	out := collect([]Driver{herdr, direct}, map[string][]Agent{}, testLogger())
+	for _, a := range out {
+		if a.Agent == "claude@aaaa1111" {
+			t.Errorf("case drift must not defeat ownership, got %v", out)
+		}
+	}
+}
+
+func TestShortIDEdges(t *testing.T) {
+	cases := map[string]string{
+		"session-.jsonl": "session", // trailing separator: use the stem
+		".jsonl":         "",        // no id at all
+	}
+	for base, want := range cases {
+		if got := shortID(base); got != want {
+			t.Errorf("shortID(%q) = %q, want %q", base, got, want)
+		}
+	}
+}
+
+func TestProcName(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// argv0 basename match.
+	p := write("cmdline", "/home/x/.local/bin/pi\x00--serve\x00")
+	if got := procName(p, write("comm", "defunct")); got != "pi" {
+		t.Errorf("argv0 basename pi should match, got %q", got)
+	}
+	// comm fallback when cmdline is empty (kernel threads, zombies
+	// aside).
+	p = write("cmdline2", "")
+	if got := procName(p, write("comm2", "claude\n")); got != "claude" {
+		t.Errorf("comm claude should match, got %q", got)
+	}
+	// A full path that is only a directory prefix must NOT match.
+	p = write("cmdline3", "/opt/claude-tools/bin/runner\x00")
+	if got := procName(p, write("comm3", "runner\n")); got != "" {
+		t.Errorf("runner is not a harness, got %q", got)
+	}
+	// Zombies are dead regardless of their name.
+	p = write("cmdline4", "")
+	if got := procName(p, write("comm4", "codex\n")); got != "codex" {
+		t.Errorf("comm codex should match, got %q", got)
+	}
+	if isZombie(write("stat", "123 (codex) Z 1")) != true {
+		t.Error("state Z should read as zombie")
+	}
+	if isZombie(write("stat2", "123 (codex) S 1")) != false {
+		t.Error("state S should not read as zombie")
+	}
+}
+
+func TestDirectDriverEnabled(t *testing.T) {
+	d := DirectDriver{Harness: []string{"claude", "hermes"}}
+	if d.enabled("claude") != true || d.enabled("codex") != false {
+		t.Error("enabled must follow the explicit list")
+	}
+	all := DirectDriver{}
+	if all.enabled("codex") != true || all.enabled("anything") != true {
+		t.Error("nil list means all")
+	}
+}
+
+func TestHermesHostnameShaping(t *testing.T) {
+	// Long hostnames truncate to 12 chars, lowercased, so the name is
+	// stable and fits the hub's display; pin the shaping.
+	home := t.TempDir()
+	touch(t, filepath.Join(home, ".hermes/state.db"), 30*time.Second)
+	a := hermesAgent(home, nil)
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowered := strings.ToLower(host)
+	if len(lowered) > 12 {
+		lowered = lowered[:12]
+	}
+	if a.Agent != "hermes@"+lowered {
+		t.Errorf("hermes name = %q, want hermes@%s", a.Agent, lowered)
 	}
 }
 
