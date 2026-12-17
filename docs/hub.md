@@ -40,7 +40,8 @@ agent calls stay strict.
 
 ```json
 {"v": 1, "name": "laptop", "os": "windows", "host_agent": "0.2.0",
- "drivers": ["herdr", "headless"], "actions": ["status.get"]}
+ "drivers": ["herdr", "headless"], "actions": ["status.get"],
+ "labels": {"node": "laptop.lan"}}
 ```
 Reply:
 ```json
@@ -51,6 +52,18 @@ Reply:
 `name` must be the invite's own name. `tier_ceiling` is 1 (view) for every host
 until commands exist; the human will raise it per host. It is never derived
 from the `actions` a host advertises.
+
+`drivers` and `actions` may list at most 50 entries each; an entry longer than
+80 characters is cut to 80.
+
+`labels` is optional and says where the host runs. Only `node`, `namespace` and
+`workload` are kept; other keys are ignored. Each value must be a string of at
+most 253 characters; a longer one is refused with `bad_request`, not cut,
+since a shortened label would name the wrong place. Leaving `labels` out keeps
+the stored labels, so a host agent that doesn't send them (any v0 one, and
+today's Go one) doesn't wipe them on restart. Sending labels replaces the
+stored ones, and `{}` clears them. Labels whose keys are all unknown are
+ignored as a whole, so only `{}` clears.
 
 **`host_heartbeat`**: every `heartbeat_every_seconds`, with the full list of
 agents on the machine. The list replaces the previous one. Each agent may
@@ -114,7 +127,7 @@ The hub will drop v0 once no v0 host agents are left.
 ## What the hub does with it
 
 - **Status view:** `relay hosts` lists every machine (UP or DOWN, when it was last
-  heard from, its tier ceiling), the agents on it and how long each has been in
+  heard from, its tier ceiling, its labels), the agents on it and how long each has been in
   its state, then the agents connected directly.
 - **Drop-off alerts:** a background watchdog checks every 15 seconds. A host that
   misses heartbeats for `RELAY_HOST_STALE_SECONDS` (default 90) is marked DOWN,

@@ -189,6 +189,46 @@ async def main():
           code == 200 and r["v"] == 0 and "tier_ceiling" not in r and "versions" not in r,
           (code, r))
 
+    # --- labels: kept on omit, replaced when sent, {} clears; only known keys
+    check("v1: no labels sent, none stored", host(H3)["labels"] == {}, host(H3))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": {
+        "node": "n1.example.lan", "namespace": "dev", "workload": "agents", "zone": "x"}})
+    check("labels: stored, unknown keys ignored",
+          code == 200 and host(H3)["labels"] == {"node": "n1.example.lan",
+                                                  "namespace": "dev", "workload": "agents"},
+          (code, r, host(H3)))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": ["node"]})
+    check("labels: must be an object", code == 400 and r["error"]["code"] == "bad_request",
+          (code, r))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": {"node": 7}})
+    check("labels: values must be strings",
+          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": {"node": "n" * 254}})
+    check("labels: a value over 253 characters is refused, not cut",
+          code == 400 and r["error"]["code"] == "bad_request" and "253" in r["error"]["message"],
+          (code, r))
+    check("labels: a refused register leaves the stored labels alone",
+          host(H3)["labels"]["node"] == "n1.example.lan", host(H3))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": {"node": "n" * 253}})
+    check("labels: 253 characters is accepted",
+          code == 200 and host(H3)["labels"] == {"node": "n" * 253}, (code, r))
+    code, r = http(f"/a/{t3}/api/host_register", v1)
+    check("labels: a re-register that leaves labels out keeps them",
+          code == 200 and host(H3)["labels"] == {"node": "n" * 253}, (code, host(H3)))
+    code, r = http(f"/a/{t3}/api/host_register", {"v": 0, "platform": "linux"})
+    check("labels: a v0 re-register keeps them too",
+          code == 200 and host(H3)["labels"] == {"node": "n" * 253}, (code, host(H3)))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": {"zone": "x"}})
+    check("labels: only unknown keys keep them (only {} clears)",
+          code == 200 and host(H3)["labels"] == {"node": "n" * 253}, (code, host(H3)))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": {}})
+    check("labels: {} clears them", code == 200 and host(H3)["labels"] == {}, (code, host(H3)))
+    code, r = http(f"/a/{t3}/api/host_register", {**v1, "labels": {"node": "n1"}})
+    check("labels: audited with the register",
+          any(e["actor"] == H3 and e["action"] == "host_register" and e["result"] == "ok"
+              and 'labels={"node": "n1"}' in e["detail"] for e in hosts.list_audit(1000)))
+    code, r = http(f"/a/{t3}/api/host_register", v1)  # put H3 back as the tests below expect
+
     code, r = http(f"/a/{t3}/api/host_heartbeat", {"v": 1, "agents": [
         {"agent": "reviewer", "harness": "claude-code", "state": "working",
          "accepts_mid_turn_input": True},

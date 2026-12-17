@@ -36,6 +36,11 @@ TIERS = {1: "view", 2: "interact", 3: "lifecycle", 4: "human-only"}
 # rewritten, because the audit log is append-only.
 _OLD_TIER_NAMES = {"view": 1, "prompt": 2, "wake": 2, "spawn": 3, "stop": 3}
 LIST_LIMIT, ITEM_LIMIT = 50, 80  # caps for drivers / actions lists
+# Labels say where a host runs. Only these keys are stored; others are ignored,
+# so a newer host agent can send more without being refused. Values are refused,
+# not cut, when too long: a shortened label would name the wrong place.
+LABEL_KEYS = ("node", "namespace", "workload")
+LABEL_VALUE_LIMIT = 253  # a full DNS name, e.g. a Kubernetes node name
 
 
 class HostError(RelayError):
@@ -101,6 +106,9 @@ MIGRATIONS = {
                host TEXT, agent TEXT, since TEXT, accepts_mid_turn_input INTEGER,
                updated_at TEXT, PRIMARY KEY (host, agent))""",
     ],
+    2: [  # labels
+        ("hosts", "labels", "TEXT"),           # JSON object; NULL = none
+    ],
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
@@ -162,6 +170,24 @@ def _str_list(value, field: str) -> list[str]:
     if len(value) > LIST_LIMIT:
         raise HostError("bad_request", f"{field} may list at most {LIST_LIMIT} entries.")
     return [x[:ITEM_LIMIT] for x in value]
+
+
+def _labels(value) -> dict:
+    """Validate v1 register labels and keep only LABEL_KEYS. {} means none."""
+    if not isinstance(value, dict):
+        raise HostError("bad_request", "labels must be an object of strings.")
+    out = {}
+    for key in LABEL_KEYS:
+        if key not in value:
+            continue
+        label = value[key]
+        if not isinstance(label, str):
+            raise HostError("bad_request", f"labels.{key} must be a string.")
+        if len(label) > LABEL_VALUE_LIMIT:
+            raise HostError("bad_request",
+                            f"labels.{key} may be at most {LABEL_VALUE_LIMIT} characters.")
+        out[key] = label
+    return out
 
 
 def _json_list(text):
@@ -255,11 +281,17 @@ def is_host_invite(host: str) -> bool:
 
 def host_register(host: str, platform: str = "", agent_version: str = "", v: int = 0,
                   name: str = "", os: str = "", host_agent: str = "",
-                  drivers: list | None = None, actions: list | None = None) -> dict:
+                  drivers: list | None = None, actions: list | None = None,
+                  labels: dict | None = None) -> dict:
     """A host agent announces itself. Safe to call again after a restart.
 
-    v1: {"v": 1, "name", "os", "host_agent", "drivers": [...], "actions": [...]}
+    v1: {"v": 1, "name", "os", "host_agent", "drivers": [...], "actions": [...],
+         "labels": {"node", "namespace", "workload"} (optional)}
     v0: {"v": 0, "platform", "agent_version"}
+
+    labels left out keep the stored ones (older host agents don't send them),
+    and so do labels whose keys are all unknown; labels sent replace them, and
+    {} clears them.
     """
     _check_version(v)
     if not NAME_RE.match(host):
@@ -278,8 +310,12 @@ def host_register(host: str, platform: str = "", agent_version: str = "", v: int
         platform, agent_version = os, host_agent
         drivers_json = json.dumps(_str_list(drivers, "drivers"))
         actions_json = json.dumps(_str_list(actions, "actions"))
+        labels_dict = None if labels is None else _labels(labels)
+        if labels and not labels_dict:  # only unknown keys: keep, don't clear;
+            labels_dict = None          # only {} itself clears
     else:  # a v0 host agent advertises neither; don't keep a newer one's lists
         drivers_json = actions_json = None
+        labels_dict = None  # v0 has no labels: keep whatever is stored
     with _con() as con:
         old = con.execute("SELECT status FROM hosts WHERE name=?", (host,)).fetchone()
         con.execute(
@@ -290,11 +326,15 @@ def host_register(host: str, platform: str = "", agent_version: str = "", v: int
                agent_version=excluded.agent_version, last_seen=excluded.last_seen,
                status='up', drivers=excluded.drivers, actions=excluded.actions""",
             (host, platform, agent_version, now(), now(), drivers_json, actions_json))
+        if labels_dict is not None:
+            con.execute("UPDATE hosts SET labels=? WHERE name=?",
+                        (json.dumps(labels_dict) if labels_dict else None, host))
         ceiling = con.execute("SELECT tier_ceiling FROM hosts WHERE name=?",
                               (host,)).fetchone()[0]
         audit(con, host, "host_register", target=host,
               detail=f"v={v} platform={platform} agent_version={agent_version}"
-                     + (f" drivers={drivers_json} actions={actions_json}" if v >= 1 else ""))
+                     + (f" drivers={drivers_json} actions={actions_json}" if v >= 1 else "")
+                     + (f" labels={json.dumps(labels_dict)}" if labels_dict is not None else ""))
         if old and old["status"] == "down":
             _alert(con, f"Host '{host}' is back (re-registered).")
     reply = {"v": v, "registered": host,
@@ -419,6 +459,7 @@ def list_hosts() -> list[dict]:
         hosts = _rows(con.execute("SELECT * FROM hosts ORDER BY name"))
         for h in hosts:
             h["drivers"], h["actions"] = _json_list(h["drivers"]), _json_list(h["actions"])
+            h["labels"] = json.loads(h["labels"]) if h["labels"] else {}
             if h["tier_ceiling"] is None:
                 h["tier_ceiling"] = DEFAULT_TIER_CEILING
             # Meta counts only when it was written by the same heartbeat as the
