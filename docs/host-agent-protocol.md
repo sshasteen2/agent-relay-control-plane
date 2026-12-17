@@ -120,6 +120,17 @@ stay queued until it returns. `host_fetch` long-polls with a cap set by
 hub configuration (recommended maximum 240s); on timeout it returns an
 empty list and the host agent simply loops.
 
+A host agent may discover agents however its machine allows — a local
+multiplexer like herdr, or the harnesses' own session stores. Store
+discovery names sessions `harness@<id>` so they can't collide with
+pane-named ones, and reports only states the store can prove: fresh
+store activity is `working`; anything quieter is `idle` only where a
+live process backs it, and never more sessions than there are
+processes. Agents keep privacy in mind too — a store path or encoded
+project directory in `detail` would expose the machine's layout to
+every reader of the status view, so discovery-driven rows carry no
+detail beyond what the name already says.
+
 ## 4. Status report (heartbeat)
 
 Each `host_heartbeat` carries the full agent list; the list replaces

@@ -5,11 +5,21 @@ package main
 // manage, like a desktop hermes). Store-first: a session file that was
 // touched recently IS the agent; a live process refines the state.
 //
-// States stay honest (spec §4): working = store touched inside
-// workWindow; idle = quiet but a live process confirms the harness is
-// running (Linux /proc); unknown = recent activity we can't confirm
-// (no /proc on Windows). We never report "blocked" — reading that
-// needs the TUI, which is herdr's job.
+// States stay honest (spec §4) and only claim what the store can
+// prove:
+//   - working: the store was touched inside workWindow.
+//   - idle: quiet, but live processes of that harness exist — and the
+//     driver never claims more idle sessions than there are live
+//     processes (newest first). We can't tie a quiet file to a
+//     specific process, so we don't claim more than exist.
+//   - Platforms without a process table (Windows, macOS): only
+//     working rows; we can't back anything else.
+// Quiet sessions with no live process, and everything older than
+// idleWindow, are simply not reported: a dead session is not an
+// agent. We never report "blocked" — that needs the TUI, which is
+// herdr's job. Detail is left empty: the encoded project directory
+// would leak the working directory to every agent that can read the
+// status view.
 //
 // Ownership is decided per harness at collect time: whatever herdr
 // reports, the direct driver drops (see collect in main.go). A session
@@ -18,6 +28,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -96,22 +107,34 @@ func (d *DirectDriver) Agents() ([]Agent, error) {
 		out = append(out, agents...)
 	}
 	if d.enabled("hermes") {
-		if a := hermesAgent(home); a.Agent != "" {
+		if a := hermesAgent(home, alive); a.Agent != "" {
 			out = append(out, a)
 		}
 	}
 	return out, nil
 }
 
-// scanJSONL walks one harness's store and reports every session file
-// touched inside idleWindow. Name is harness@<short-id>; Detail is the
-// session's project directory (claude/pi) or day path (codex).
-func scanJSONL(home string, spec jsonlSpec, alive map[string]bool) []Agent {
+// quietSession is a session file with recent-enough activity to
+// consider, waiting on the process count to see if it makes the cut.
+type quietSession struct {
+	path  string
+	mtime time.Time
+}
+
+// scanJSONL walks one harness's store. Fresh sessions are working.
+// Quiet ones make the idle cut only while live processes last —
+// newest first, never more than the process count, and only where a
+// process table exists at all.
+func scanJSONL(home string, spec jsonlSpec, alive map[string]int) []Agent {
 	root := filepath.Join(home, filepath.FromSlash(spec.rel))
-	var out []Agent
+	var working []Agent
+	var quiet []quietSession
 	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
 			return nil // unreadable or missing store: this harness is just not here
+		}
+		if strings.Contains(filepath.ToSlash(path), "/subagents/") {
+			return nil // claude subagent transcripts are not separate agents
 		}
 		info, err := entry.Info()
 		if err != nil {
@@ -121,40 +144,40 @@ func scanJSONL(home string, spec jsonlSpec, alive map[string]bool) []Agent {
 		if since > idleWindow {
 			return nil
 		}
-		agent := Agent{
-			Agent:   spec.harness + "@" + shortID(entry.Name()),
-			Harness: spec.harness,
-			State:   classify(spec.harness, since, alive),
-			Detail:  detail(root, path),
+		if since <= workWindow {
+			working = append(working, Agent{
+				Agent:   spec.harness + "@" + shortID(entry.Name()),
+				Harness: spec.harness,
+				State:   "working",
+			})
+			return nil
 		}
-		if agent.State != "" {
-			out = append(out, agent)
-		}
+		quiet = append(quiet, quietSession{path: path, mtime: info.ModTime()})
 		return nil
 	})
-	return out
-}
-
-// classify picks the state from activity age and process liveness.
-// Empty means "don't report": on Linux an old-but-quiet session with
-// no live process is a dead session, not an agent.
-func classify(harness string, since time.Duration, alive map[string]bool) string {
-	switch {
-	case since <= workWindow:
-		return "working"
-	case alive[harness]:
-		return "idle"
-	case alive == nil:
-		// No process table here (Windows): can't tell a quiet session
-		// from a dead one, so say so instead of guessing idle.
-		return "unknown"
+	if alive == nil || alive[spec.harness] == 0 || len(quiet) == 0 {
+		return working // no process verdict, or nothing alive to back idle
 	}
-	return ""
+	sort.Slice(quiet, func(i, j int) bool { return quiet[i].mtime.After(quiet[j].mtime) })
+	n := alive[spec.harness]
+	if n > len(quiet) {
+		n = len(quiet)
+	}
+	for _, q := range quiet[:n] {
+		working = append(working, Agent{
+			Agent:   spec.harness + "@" + shortID(filepath.Base(q.path)),
+			Harness: spec.harness,
+			State:   "idle",
+		})
+	}
+	return working
 }
 
-// hermesAgent reports the machine's hermes daemon, if its store was
-// touched inside idleWindow. The WAL file carries the newest writes.
-func hermesAgent(home string) Agent {
+// hermesAgent reports the machine's hermes daemon. The WAL file
+// carries the newest writes, so a fresh WAL is working; on Linux a
+// quiet database with a live hermes process is idle, and anything
+// quieter than that is not an agent anymore.
+func hermesAgent(home string, alive map[string]int) Agent {
 	db := filepath.Join(home, filepath.FromSlash(hermesDB))
 	wal := db + "-wal"
 	fresh := db
@@ -171,9 +194,13 @@ func hermesAgent(home string) Agent {
 	if since > idleWindow {
 		return Agent{}
 	}
-	state := "working"
 	if since > workWindow {
-		state = "unknown" // quiet db: daemon may be idle or gone; mtime can't say
+		// Quiet db: the mtime can't say idle by itself. Only a live
+		// process can back it, and only where a process table exists.
+		if alive == nil || alive["hermes"] == 0 {
+			return Agent{}
+		}
+		since = workWindow + 1 // fall through to idle below
 	}
 	host, err := os.Hostname()
 	if err != nil || host == "" {
@@ -182,21 +209,30 @@ func hermesAgent(home string) Agent {
 	if len(host) > 12 {
 		host = host[:12]
 	}
+	state := "working"
+	if since > workWindow {
+		state = "idle"
+	}
 	return Agent{Agent: "hermes@" + strings.ToLower(host),
-		Harness: "hermes", State: state, Detail: hermesDB}
+		Harness: "hermes", State: state}
 }
 
-// shortID turns a session filename into a short stable id: the last
-// dash/underscore token, hex-ish, cut to 8 chars — e.g. the uuid tail
-// of codex's rollout-2026-12-16T19-14-45-abcdef….jsonl or pi's
-// 2026-12-09T01-42-27-832Z_01a25877-….jsonl.
+// shortID turns a session filename into a short stable id: the tail
+// after the LAST separator in the name — the random part of the id, so
+// sessions started seconds apart don't share one (pi stamps its uuid
+// with a timestamp, so its leading group collides). Cut to 8 chars.
 func shortID(base string) string {
 	name := strings.TrimSuffix(base, ".jsonl")
+	cut := -1
+	if i := strings.LastIndex(name, "-"); i > cut {
+		cut = i
+	}
+	if i := strings.LastIndex(name, "_"); i > cut {
+		cut = i
+	}
 	tok := name
-	for _, sep := range []string{"-", "_"} {
-		if i := strings.LastIndex(name, sep); i >= 0 {
-			tok = name[i+1:]
-		}
+	if cut >= 0 && cut+1 < len(name) {
+		tok = name[cut+1:]
 	}
 	if len(tok) > 8 {
 		tok = tok[:8]
@@ -208,12 +244,4 @@ func shortID(base string) string {
 		}
 	}
 	return tok
-}
-
-func detail(root, path string) string {
-	rel, err := filepath.Rel(root, filepath.Dir(path))
-	if err != nil || rel == "." {
-		return ""
-	}
-	return filepath.ToSlash(rel)
 }

@@ -5,6 +5,7 @@
   "herdr_enabled": true,
   "herdr_bin": "herdr",
   "herdr_session": "",
+  "direct_drivers": ["claude", "codex", "pi", "hermes"],
   "static_agents": [
     { "agent": "nightly-indexer", "harness": "custom", "state": "unknown", "detail": "scheduled cloud job; no local driver" }
   ]

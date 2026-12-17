@@ -54,6 +54,12 @@ func main() {
 		log.Error("static_agents", "err", err)
 		os.Exit(1)
 	}
+	for _, name := range cfg.DirectDrivers {
+		if _, ok := jsonlStores[name]; !ok && name != "hermes" {
+			log.Warn("unknown direct driver name scans nothing — valid: claude, codex, pi, hermes",
+				"driver", name)
+		}
+	}
 
 	client := NewClient(cfg)
 	drivers := BuildDrivers(cfg)

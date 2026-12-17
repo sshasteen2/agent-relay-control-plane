@@ -1,8 +1,8 @@
 package main
 
-// process.go — is a harness actually running? Linux reads /proc
-// (stdlib only); platforms without /proc return nil and callers fall
-// back to mtime-only states.
+// process.go — is a harness actually running, and how many? Linux
+// reads /proc (stdlib only); platforms without /proc return nil and
+// callers fall back to store-only states.
 
 import (
 	"os"
@@ -10,24 +10,25 @@ import (
 	"strings"
 )
 
-// scanProcesses maps harness name -> a live process exists. Only
+// scanProcesses maps harness name -> number of live processes. Only
 // argv[0] and comm are matched (exact basename), so a claude project
-// path inside someone's arguments can't fake a hit. nil means the
-// platform has no /proc (Windows for now) — callers degrade to
-// mtime-only states.
-func scanProcesses(_ string) map[string]bool {
+// path inside someone's arguments can't fake a hit. The count caps
+// how many quiet sessions may be called idle. nil means the platform
+// has no /proc (Windows, macOS) — callers degrade to store-only
+// states.
+func scanProcesses(_ string) map[string]int {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
 	}
-	alive := map[string]bool{}
+	alive := map[string]int{}
 	for _, entry := range entries {
 		if !entry.IsDir() || !isPID(entry.Name()) {
 			continue
 		}
 		proc := filepath.Join("/proc", entry.Name())
 		if hit := procName(filepath.Join(proc, "cmdline"), filepath.Join(proc, "comm")); hit != "" {
-			alive[hit] = true
+			alive[hit]++
 		}
 	}
 	return alive
@@ -59,7 +60,7 @@ func procName(cmdlinePath, commPath string) string {
 		comm = strings.TrimRight(string(raw), "\n")
 	}
 	for _, candidate := range []string{basename(argv0), strings.TrimSpace(comm)} {
-		if jsonlStores[candidate] != (jsonlSpec{}) || candidate == "hermes" {
+		if _, ok := jsonlStores[candidate]; ok || candidate == "hermes" {
 			return candidate
 		}
 	}

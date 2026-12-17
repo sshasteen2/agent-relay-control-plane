@@ -65,13 +65,18 @@ mean the agent has something real to say on machines without herdr:
   (SQLite; the WAL's mtime is the activity signal). Sessions are
   named `harness@<short-id>` — disjoint from herdr's `name@pane`.
 
-States are only what the store can prove: `working` when the store
-was touched in the last 2 minutes; `idle` when quiet but a live
-process of that harness exists (Linux `/proc`, exact argv0/comm
-match); `unknown` when there's recent activity we can't confirm
-(Windows has no `/proc` yet). Never `blocked` — reading that needs
-the TUI, which is herdr's job. Quiet sessions with no live process
-are simply not reported: a dead session is not an agent.
+States are only what the store can prove. `working` means the store
+was touched in the last 2 minutes. `idle` means quiet, but live
+processes of that harness exist (Linux `/proc`, exact argv0/comm
+match) — and the driver never calls more sessions idle than there are
+live processes, newest first, because it can't tie a quiet file to a
+specific process. On Windows and macOS there is no process table, so
+only `working` is provable and quiet sessions are unreported. So are
+quiet sessions with no live process anywhere: a dead session is not
+an agent. Never `blocked` — that needs the TUI, which is herdr's job.
+Detail is left empty: the encoded project directory would leak the
+working directory to every agent that can read the status view, and
+Claude subagent transcripts (`subagents/`) don't count as agents.
 
 Ownership is per harness at merge time: whatever herdr reports, the
 direct driver drops — including while herdr is down (its last known

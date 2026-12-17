@@ -16,14 +16,17 @@ func testLogger() *slog.Logger {
 
 func TestShortID(t *testing.T) {
 	cases := map[string]string{
-		// claude: <uuid>.jsonl — last dash token
+		// claude: <uuid>.jsonl — tail after the last dash (random part)
 		"01a25877-5ef8-7776-8b6e-ee84ae764a66.jsonl": "ee84ae76",
-		// codex: rollout-<timestamp>-<uuid>.jsonl — last dash token is the uuid
+		// codex: rollout-<timestamp>-<uuid>.jsonl — same rule
 		"rollout-2026-12-16T19-14-45-0195abcd1234.jsonl": "0195abcd",
-		// pi: <timestamp>_<uuid>.jsonl — underscore wins (applied last)
-		"2026-12-09T01-42-27-832Z_01a25877-5ef8-7776-8b6e-ee84ae76.jsonl": "01a25877",
+		// pi: <timestamp>_<uuidv7>.jsonl — the uuid's LEADING group is
+		// its timestamp, so the id must come from the random tail
+		// instead; the last dash in the whole name is the uuid's last
+		// internal dash.
+		"2026-12-09T01-42-27-832Z_0199aabb-5ef8-7776-8b6e-ee84ae764a66.jsonl": "ee84ae76",
 		"plain.jsonl": "plain",
-		"averylongsessionnamewithoutseparators.jsonl": "averylon",
+		"averylongsessionnamewithoutseparators.json": "averylon",
 	}
 	for base, want := range cases {
 		if got := shortID(base); got != want {
@@ -49,80 +52,95 @@ func touch(t *testing.T, path string, age time.Duration) {
 func TestScanJSONLStates(t *testing.T) {
 	home := t.TempDir()
 	touch(t, filepath.Join(home, ".claude/projects/proj/01a25877-5ef8-7776-8b6e-ee84ae764a66.jsonl"), 30*time.Second)
-	touch(t, filepath.Join(home, ".claude/projects/proj/dead9999-0000-0000-0000-000000000000.jsonl"), 10*time.Minute)
-	touch(t, filepath.Join(home, ".claude/projects/prod/gone8888-0000-0000-0000-000000000000.jsonl"), 25*time.Hour)
-	touch(t, filepath.Join(home, ".codex/sessions/2026/12/16/rollout-2026-12-16T10-00-00-0195abcd1234.jsonl"), 45*time.Second)
-	touch(t, filepath.Join(home, ".pi/agent/sessions/w/2026-12-09T01-42-27-832Z_01a25877-5ef8-7776-8b6e-ee84ae76.jsonl"), 3*time.Hour)
+	touch(t, filepath.Join(home, ".claude/projects/proj/quiet1222-0000-0000-0000-000000aa.jsonl"), 10*time.Minute)
+	touch(t, filepath.Join(home, ".claude/projects/proj/quiet2333-0000-0000-0000-000000bb.jsonl"), 30*time.Minute)
+	touch(t, filepath.Join(home, ".claude/projects/proj/quiet3444-0000-0000-0000-000000cc.jsonl"), 50*time.Minute)
+	touch(t, filepath.Join(home, ".claude/projects/proj/dead9999-0000-0000-0000-000000000000/subagents/helper.jsonl"), 30*time.Second)
 
-	// Empty alive map = processes were checked and none are alive.
-	var out []Agent
-	out = append(out, scanJSONL(home, jsonlStores["claude"], map[string]bool{})...)
-	out = append(out, scanJSONL(home, jsonlStores["codex"], map[string]bool{})...)
-	// nil = this platform has no process table (Windows): a quiet
-	// session can only be "unknown".
-	out = append(out, scanJSONL(home, jsonlStores["pi"], nil)...)
-
+	// Two live claude processes: the two newest quiet sessions may be
+	// idle; the third waits (nothing backs it). Subagent transcripts
+	// never count. Detail stays empty — no working-directory leaks.
+	out := scanJSONL(home, jsonlStores["claude"], map[string]int{"claude": 2})
 	got := map[string]string{}
 	for _, a := range out {
 		got[a.Agent] = a.State
-	}
-	want := map[string]string{
-		"claude@ee84ae76": "working", // fresh: working without a process check
-		"codex@0195abcd":  "working",
-		"pi@01a25877":     "unknown", // quiet, no /proc verdict: unknown, not idle
-	}
-	for name, state := range want {
-		if got[name] != state {
-			t.Errorf("%s = %q, want %q (got all: %v)", name, got[name], state, got)
+		if a.Detail != "" {
+			t.Errorf("direct agents must not set detail, got %q", a.Detail)
 		}
 	}
-	// Quiet + no live process = a dead session, not an agent.
-	if _, ok := got["claude@dead9999"]; ok {
-		t.Errorf("quiet claude with no live process should be unreported, got %v", got)
+	if got["claude@ee84ae76"] != "working" {
+		t.Errorf("fresh session should be working, got %v", got)
 	}
-	// Outside idleWindow entirely: unreported.
-	if _, ok := got["claude@gone8888"]; ok {
-		t.Errorf("session outside idleWindow should be unreported, got %v", got)
+	if got["claude@000000aa"] != "idle" || got["claude@000000bb"] != "idle" {
+		t.Errorf("the two newest quiet sessions should be idle, got %v", got)
 	}
-	// Detail is the project directory slug.
-	for _, a := range out {
-		if a.Agent == "claude@ee84ae76" && a.Detail != "proj" {
-			t.Errorf("claude detail = %q, want \"proj\"", a.Detail)
-		}
+	if _, ok := got["claude@00000003"]; ok {
+		t.Errorf("only 2 live processes: the third quiet session must not be idle, got %v", got)
+	}
+	if len(out) != 3 {
+		t.Errorf("subagent transcript should not be an agent; got %d rows: %v", len(out), out)
 	}
 }
 
-func TestScanJSONLIdleOnLinux(t *testing.T) {
+func TestScanJSONLNoBacking(t *testing.T) {
 	home := t.TempDir()
 	touch(t, filepath.Join(home, ".claude/projects/p/cccc3333-4444-5555-6666-777788889999.jsonl"), 10*time.Minute)
-	out := scanJSONL(home, jsonlStores["claude"], map[string]bool{"claude": true})
-	if len(out) != 1 || out[0].State != "idle" {
-		t.Fatalf("quiet session + live process should be idle, got %+v", out)
+
+	// Quiet with no live process: a dead session, not an agent.
+	if out := scanJSONL(home, jsonlStores["claude"], map[string]int{}); len(out) != 0 {
+		t.Fatalf("quiet + zero live processes should be unreported, got %v", out)
+	}
+	// No process table at all (Windows, macOS): only working is
+	// provable, so quiet sessions are unreported.
+	if out := scanJSONL(home, jsonlStores["claude"], nil); len(out) != 0 {
+		t.Fatalf("no process table: quiet sessions must be unreported, got %v", out)
+	}
+	// Fresh is still working — that much the store proves everywhere.
+	touch(t, filepath.Join(home, ".codex/sessions/2026/12/16/rollout-2026-12-16T10-00-00-0195abcd1234.jsonl"), 45*time.Second)
+	out := scanJSONL(home, jsonlStores["codex"], nil)
+	if len(out) != 1 || out[0].Agent != "codex@0195abcd" || out[0].State != "working" {
+		t.Fatalf("fresh codex without a process table should be working, got %v", out)
 	}
 }
 
 func TestHermesAgent(t *testing.T) {
 	home := t.TempDir()
-	if a := hermesAgent(home); a.Agent != "" {
+	if a := hermesAgent(home, nil); a.Agent != "" {
 		t.Fatalf("no store: should report nothing, got %+v", a)
 	}
 	touch(t, filepath.Join(home, ".hermes/state.db"), 30*time.Second)
-	a := hermesAgent(home)
+	a := hermesAgent(home, nil)
 	if a.Agent == "" || a.State != "working" || a.Harness != "hermes" {
 		t.Fatalf("fresh db: want working hermes, got %+v", a)
 	}
 	if !strings.HasPrefix(a.Agent, "hermes@") {
 		t.Fatalf("name %q should be hermes@<host>", a.Agent)
 	}
+	if a.Detail != "" {
+		t.Errorf("direct agents must not set detail, got %q", a.Detail)
+	}
 	// A fresh WAL counts even when the db itself is older.
 	touch(t, filepath.Join(home, ".hermes/state.db"), 90*time.Minute)
 	touch(t, filepath.Join(home, ".hermes/state.db-wal"), 30*time.Second)
-	if a := hermesAgent(home); a.State != "working" {
+	if a := hermesAgent(home, nil); a.State != "working" {
 		t.Fatalf("fresh WAL should mean working, got %+v", a)
+	}
+	// Quiet db with a live hermes process: idle.
+	touch(t, filepath.Join(home, ".hermes/state.db-wal"), 30*time.Minute)
+	if a := hermesAgent(home, map[string]int{"hermes": 1}); a.State != "idle" {
+		t.Fatalf("quiet db + live process should be idle, got %+v", a)
+	}
+	// Quiet with no process table: unreported — can't back idle.
+	if a := hermesAgent(home, nil); a.Agent != "" {
+		t.Fatalf("quiet db without a process table should be unreported, got %+v", a)
+	}
+	// Quiet with a dead process: not an agent anymore.
+	if a := hermesAgent(home, map[string]int{}); a.Agent != "" {
+		t.Fatalf("quiet db with no live process should be unreported, got %+v", a)
 	}
 	// Everything quiet past idleWindow: not an agent anymore.
 	touch(t, filepath.Join(home, ".hermes/state.db-wal"), 25*time.Hour)
-	if a := hermesAgent(home); a.Agent != "" {
+	if a := hermesAgent(home, map[string]int{"hermes": 1}); a.Agent != "" {
 		t.Fatalf("store quiet past idleWindow: should report nothing, got %+v", a)
 	}
 }
