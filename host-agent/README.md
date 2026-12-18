@@ -10,11 +10,49 @@ Contract: [`docs/host-agent-protocol.md`](../docs/host-agent-protocol.md).
 This build speaks protocol v1; the hub still accepts v0, so
 not-yet-upgraded host agents keep working (spec section 8).
 
+## Install
+
+Releases are built by hand:
+`.github/workflows/host-agent-release.yml` → *Run workflow*. The default
+run builds `linux-amd64`, `linux-arm64` and `windows-amd64` packages
+plus `checksums.txt` and uploads them as workflow artifacts; uncheck
+*dry run* to also tag and publish them as a GitHub release. Each
+package carries its installer.
+
+Linux (no sudo; installs to `~/.local/bin`, a `systemd --user` unit,
+and a config skeleton):
+
+    tar xzf relay-host-*-linux-*.tar.gz && cd relay-host-*-linux-*/
+    ./install.sh   # prompts for the hub address and a host name
+
+Windows (no admin; installs to `%LOCALAPPDATA%\Programs\relay-host`
+and a hidden logon Scheduled Task — no execution-time limit, runs on
+battery):
+
+    Expand-Archive relay-host-*-windows-amd64.zip
+    cd relay-host-*-windows-amd64
+    powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+(The zip is flat, so however you extract it there is exactly one
+folder to `cd` into; the linux `cd` carries a trailing slash so the
+glob matches the extracted directory, not the `.tar.gz` beside it.)
+
+Both installers prompt for the hub address and a host name, record
+the secret's path in the config (`secret_file` — so neither the
+systemd unit's environment nor the scheduled task has to carry it),
+and write a placeholder there. Replace the placeholder with the
+secret from the hub machine (`relay invite <host-name> --host`),
+then run the start command the installer printed. A real Windows
+service (svc harness) is future work; the logon task is the boring
+80% and needs no elevation.
+
 ## Build
 
     go build -o relay-host .
 
 No dependencies outside the Go standard library — the binary is static.
+Release builds stamp the version:
+`go build -ldflags "-X main.version=vX.Y.Z"`; a plain build says `dev`.
 
 ## Run
 

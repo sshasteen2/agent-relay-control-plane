@@ -20,7 +20,9 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+// version is stamped at release build time via
+// -ldflags "-X main.version=vX.Y.Z"; a plain `go build` says dev.
+var version = "dev"
 
 // heartbeatLoop exit codes.
 const (

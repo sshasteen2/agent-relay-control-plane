@@ -2,6 +2,7 @@
   "hub_url": "http://127.0.0.1:8765",
   "name": "",
   "agent_version": "",
+  "secret_file": "",
   "herdr_enabled": true,
   "herdr_bin": "herdr",
   "herdr_session": "",

@@ -13,7 +13,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/relay-host -config %h/.config/relay-host/host-agent.json
+ExecStart=%h/.local/bin/relay-host -config %h/.config/relay-host/host-agent.json
 Environment=RELAY_HOST_SECRET_FILE=%h/.config/relay-host/secret
 Restart=on-failure
 RestartSec=15

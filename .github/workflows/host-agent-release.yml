@@ -1,0 +1,179 @@
+name: host-agent-release
+
+# Manual builds of installable agent packages (linux + windows). The Go
+# cross-compiles from one ubuntu runner; no per-OS runners needed.
+#
+#   Dry run (default): build, package, upload as workflow artifacts.
+#   Release run:       requires an explicit semver version, runs on
+#                      main only, and tags + publishes a GitHub release
+#                      from a dedicated job (the only one with write).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version stamp. Dry run default: v0.0.0-dev.<run number>. A release requires explicit semver (e.g. v0.2.0).'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Build and upload artifacts only, no release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-agent-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ inputs.version || format('v0.0.0-dev.{0}', github.run_number) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Early guardrails
+        # Fail fast: a bad version or branch must not spend a full
+        # cross-compile before dying in publish. (publish repeats
+        # these as a backstop.)
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ "${{ inputs.dry_run }}" != "true" ]; then
+            [ -n "${VERSION_INPUT}" ] || {
+              echo "a real release needs an explicit version input (blank means dry-run naming)"; exit 1; }
+            echo "${VERSION_INPUT}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || {
+              echo "version '${VERSION_INPUT}' is not semver like v0.2.0 (prerelease/build suffix ok)"; exit 1; }
+            [ "${GITHUB_REF_NAME}" = "main" ] || {
+              echo "releases publish from main only (this run is on '${GITHUB_REF_NAME}')"; exit 1; }
+            git ls-remote --exit-code --tags origin "refs/tags/${VERSION_INPUT}" >/dev/null 2>&1 && {
+              echo "tag ${VERSION_INPUT} already exists — releases are never moved"; exit 1; }
+            true
+          fi
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: host-agent/go.mod
+
+      - name: Build linux and windows binaries
+        working-directory: host-agent
+        run: |
+          set -eu
+          LDFLAGS="-s -w -X main.version=${VERSION}"
+          mkdir -p ../dist
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            GOOS=${target%/*}; GOARCH=${target#*/}
+            ext=""; [ "$GOOS" = windows ] && ext=".exe"
+            CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
+              -o "../dist/relay-host-${GOOS}-${GOARCH}${ext}" .
+          done
+
+      - name: Package
+        working-directory: host-agent
+        run: |
+          set -eu
+          cd ../dist
+          # Each archive extracts one relay-host-<version>-<os>-<arch>/
+          # directory with the binary named plain relay-host[.exe], so
+          # the README's `cd` and the installers agree.
+          for arch in amd64 arm64; do
+            dir="relay-host-${VERSION}-linux-${arch}"
+            mkdir "$dir"
+            cp "relay-host-linux-${arch}" "$dir/relay-host"
+            cp ../host-agent/relay-host.service ../host-agent/host-agent.example.json \
+               ../host-agent/install.sh "$dir/"
+            chmod 0755 "$dir/relay-host" "$dir/install.sh"
+            tar czf "relay-host-${VERSION}-linux-${arch}.tar.gz" "$dir"
+          done
+          wdir="relay-host-${VERSION}-windows-amd64"
+          mkdir "$wdir"
+          cp relay-host-windows-amd64.exe "$wdir/relay-host.exe"
+          cp ../host-agent/host-agent.example.json ../host-agent/install.ps1 "$wdir/"
+          # Windows zips FLAT (files at the archive root): Explorer's
+          # Extract All creates a folder named after the zip, so a
+          # staged folder inside would nest two levels deep.
+          (cd "$wdir" && zip -q "../relay-host-${VERSION}-windows-amd64.zip" *)
+          sha256sum relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip \
+            > checksums.txt
+          # Only releaseables leave this runner: the staging
+          # directories stay local (an artifact glob like relay-host-*
+          # would collect them as directories, and gh cannot upload a
+          # directory as a release asset — the first real release
+          # would ship a tag with zero assets).
+          mkdir release
+          mv relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip \
+            checksums.txt release/
+          ls -la release/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-host-${{ env.VERSION }}
+          path: dist/release/*
+          if-no-files-found: error
+
+  publish:
+    # Real releases only: explicit semver, from main, and the only job
+    # with write access.
+    if: ${{ !inputs.dry_run }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version || format('v0.0.0-dev.{0}', github.run_number) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guardrails
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -eu
+          # An empty version input means the dry-run default name
+          # (v0.0.0-dev.<run>), which the old case-glob happily
+          # matched — so a release dispatch with the version left
+          # blank published a junk release. Require the input, then
+          # hold it to semver.
+          [ -n "${VERSION_INPUT}" ] || {
+            echo "a real release needs an explicit version input (blank means dry-run naming)"; exit 1; }
+          echo "${VERSION_INPUT}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || {
+            echo "version '${VERSION_INPUT}' is not semver like v0.2.0 (prerelease/build suffix ok)"; exit 1; }
+          if [ "${GITHUB_REF_NAME}" != "main" ]; then
+            echo "releases publish from main only (this run is on '${GITHUB_REF_NAME}')"; exit 1
+          fi
+          # Fail on an existing tag before spending the download.
+          git ls-remote --exit-code --tags origin "refs/tags/${VERSION}" >/dev/null 2>&1 && {
+            echo "tag ${VERSION} already exists — releases are never moved"; exit 1; }
+          true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: relay-host-${{ env.VERSION }}
+          path: dist
+
+      - name: Tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git tag "${VERSION}"
+          git push origin "refs/tags/${VERSION}"
+          EXTRA=""
+          case "${VERSION}" in *-*) EXTRA="--prerelease" ;; esac
+          cd dist
+          # Explicit extensions: a bare relay-host-* glob must never
+          # try to upload a directory.
+          gh release create "${VERSION}" $EXTRA \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "relay-host ${VERSION}" \
+            --notes "Manual host-agent release. Install: extract and run install.sh (linux) or install.ps1 (windows). checksums.txt covers download integrity (sha256 over each archive)." \
+            relay-host-${VERSION}-*.tar.gz relay-host-${VERSION}-*.zip checksums.txt

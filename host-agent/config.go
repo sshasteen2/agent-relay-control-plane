@@ -18,6 +18,7 @@ type StaticAgent struct {
 type Config struct {
 	HubURL       string        `json:"hub_url"`
 	Secret       string        `json:"secret"`
+	SecretFile   string        `json:"secret_file"`
 	Name         string        `json:"name"`
 	AgentVersion string        `json:"agent_version"`
 	HerdrEnabled bool          `json:"herdr_enabled"`
@@ -64,11 +65,27 @@ func LoadConfig(path string) (Config, error) {
 		}
 		cfg.Secret = strings.TrimSpace(string(b))
 	}
+	// The installer's path: config-keyed, so service environments that
+	// can't set env vars (Windows scheduled tasks) still find the
+	// secret. Env still wins when present.
+	if cfg.Secret == "" && cfg.SecretFile != "" {
+		b, err := os.ReadFile(cfg.SecretFile)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.Secret = strings.TrimSpace(string(b))
+	}
 	if v := os.Getenv("RELAY_HOST_NAME"); v != "" {
 		cfg.Name = v
 	}
 	if v := os.Getenv("HERDR_SESSION"); v != "" {
 		cfg.HerdrSession = v
+	}
+	// The example config ships "agent_version": "" — an unmarshal of
+	// that blanks the ldflags-stamped default above, and the hub then
+	// shows an empty version. Re-default after unmarshal.
+	if cfg.AgentVersion == "" {
+		cfg.AgentVersion = version
 	}
 	if cfg.Name == "" {
 		h, err := os.Hostname()
