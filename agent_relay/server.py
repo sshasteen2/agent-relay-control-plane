@@ -239,7 +239,7 @@ def host_heartbeat(ctx: Context, agents: list[dict] | None = None,
 async def host_fetch(ctx: Context, wait_seconds: float | None = None,
                      v: int = 0, host: str = "") -> dict:
     """For host agents (v1 only): long-poll for queued commands for this machine.
-    wait_seconds is optional and capped by RELAY_FETCH_MAX_SECONDS."""
+    wait_seconds is optional (omitted = RELAY_FETCH_MAX_SECONDS, <= 0 = immediate)."""
     return await _host_call_async(
         "host_fetch", ctx, host, v,
         lambda h: hosts.host_fetch(h, wait_seconds=wait_seconds, v=v))

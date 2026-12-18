@@ -48,7 +48,6 @@ LABEL_VALUE_LIMIT = 253  # a full DNS name, e.g. a Kubernetes node name
 COMMAND_TTL_SECONDS = int(os.environ.get("RELAY_COMMAND_TTL_SECONDS", "3600"))
 COMMAND_RESULT_ALERT_SECONDS = int(os.environ.get("RELAY_COMMAND_RESULT_ALERT_SECONDS", "600"))
 FETCH_MAX_SECONDS = int(os.environ.get("RELAY_FETCH_MAX_SECONDS", "240"))
-DEFAULT_FETCH_WAIT_SECONDS = 60
 FETCH_POLL_INTERVAL = 0.25
 MAX_QUEUED_COMMANDS_PER_HOST = 100
 PROMPT_MAX_BYTES = 8192        # 8 KB UTF-8 bytes (spec section 5)
@@ -1116,10 +1115,10 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
                      v: int = 0) -> dict:
     """Host agent call (v1 only): long-poll for queued commands for this host.
 
-    wait_seconds defaults to min(60, RELAY_FETCH_MAX_SECONDS) when omitted, and
-    is capped at RELAY_FETCH_MAX_SECONDS (default 240). Passing 0 polls once
-    without waiting. Commands are claimed at most once inside BEGIN IMMEDIATE;
-    no write lock is held while waiting.
+    When wait_seconds is omitted, long-polls up to RELAY_FETCH_MAX_SECONDS
+    (default 240); 0 or a negative value polls once and returns immediately.
+    Positive values are capped at RELAY_FETCH_MAX_SECONDS. Commands are claimed
+    at most once inside BEGIN IMMEDIATE; no write lock is held while waiting.
     """
     if not is_host_invite(host):
         raise HostError("unauthorized",
@@ -1127,15 +1126,14 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
                         f"creates host invites with: relay invite {host} --host", 403)
     _check_v1_only(v, "host_fetch")
     if wait_seconds is None:
-        wait = float(min(DEFAULT_FETCH_WAIT_SECONDS, FETCH_MAX_SECONDS))
+        wait = float(max(0, FETCH_MAX_SECONDS))
     else:
         if (isinstance(wait_seconds, bool)
                 or not isinstance(wait_seconds, (int, float))
-                or not math.isfinite(wait_seconds)
-                or wait_seconds < 0):
+                or not math.isfinite(wait_seconds)):
             raise HostError("bad_request",
-                            "wait_seconds must be a non-negative number.")
-        wait = min(float(wait_seconds), float(FETCH_MAX_SECONDS))
+                            "wait_seconds must be a finite number.")
+        wait = 0.0 if wait_seconds <= 0 else min(float(wait_seconds), float(FETCH_MAX_SECONDS))
 
     start_hash = _invite_hash(host)
     cmds = _claim_commands(host, touch_fetch=True, expect_hash=start_hash)

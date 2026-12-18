@@ -89,8 +89,8 @@ don't send `since`: the hub keeps it per agent from its own clock, carried over
 while the state holds and reset when it changes.
 
 **`host_fetch`** (v1 only, long poll): wait for queued commands for this host.
-`wait_seconds` is optional (default 60, capped at `RELAY_FETCH_MAX_SECONDS`,
-default 240; pass `0` to poll once without waiting). Commands are delivered at
+`wait_seconds` is optional (omitted = long-poll up to `RELAY_FETCH_MAX_SECONDS`,
+default 240; `0` or a negative value polls once and returns immediately). Commands are delivered at
 most once in issue order, and each fetch re-checks expiry, invite hash,
 `tier_ceiling`, and advertised `actions`.
 

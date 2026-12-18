@@ -563,13 +563,28 @@ async def main():
     check("unregistered host_fetch gets 400 unknown_host",
           code == 400 and r["error"]["code"] == "unknown_host", (code, r))
 
-    # Invalid wait_seconds refused
+    # Negative wait_seconds returns immediately (like 0)
+    t0 = time.monotonic()
     code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": -1})
-    check("negative wait_seconds refused with bad_request",
-          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    dt_neg = time.monotonic() - t0
+    check("negative wait_seconds returns immediately with empty list",
+          code == 200 and r == {"v": 1, "commands": []} and dt_neg < 0.5,
+          (code, r, round(dt_neg, 2)))
+
+    # Invalid wait_seconds (bool, non-numeric, non-finite) refused
     code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": True})
     check("bool wait_seconds refused with bad_request",
           code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": "fast"})
+    check("non-numeric wait_seconds refused with bad_request",
+          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        try:
+            await hosts.host_fetch(HF, wait_seconds=bad_val, v=1)
+            check(f"non-finite wait_seconds ({bad_val}) refused with bad_request", False, "succeeded")
+        except hosts.HostError as e:
+            check(f"non-finite wait_seconds ({bad_val}) refused with bad_request",
+                  e.code == "bad_request", (e.code, str(e)))
 
     # Unknown fields ignored on REST host_fetch (also sets last_fetch_at)
     code, r = http_post(f"/a/{tf}/api/host_fetch",
@@ -661,13 +676,13 @@ async def main():
               and (fetch_max - 0.3) <= dt_cap < (fetch_max + 3.0),
               (code_cap, r_cap, round(dt_cap, 2), fetch_max))
 
-        # Omitting wait_seconds uses default (capped by fetch_max_seconds)
+        # Omitting wait_seconds long-polls up to fetch_max_seconds
         t0 = time.monotonic()
         code_def, r_def = await asyncio.to_thread(
             http_post, f"/a/{tf}/api/host_fetch", {"v": 1}
         )
         dt_def = time.monotonic() - t0
-        check("omitted wait_seconds long-polls using default (capped by fetch_max_seconds)",
+        check("omitted wait_seconds long-polls up to fetch_max_seconds",
               code_def == 200 and r_def == {"v": 1, "commands": []}
               and (fetch_max - 0.3) <= dt_def < (fetch_max + 3.0),
               (code_def, r_def, round(dt_def, 2), fetch_max))
