@@ -168,7 +168,7 @@ no REST or MCP tool for issuing commands:
 - `relay command <host> <action> [--agent ...] [--text ...] [--timeout S] [--harness ...] [--mode resident|oneshot] [--cwd ...] [--arg ...] [--expires 10m]`:
   validate arguments against the protocol §5 table, check the host's advertised
   `actions` and `tier_ceiling`, enforce the 8 KB UTF-8 cap on `agent.prompt`
-  and the 100 queued-command limit per host, and enqueue the command bound to
+  and the 100 queued-command limit per host (`rate_limited`), and enqueue the command bound to
   the host invite's `token_hash`. Warns when the host has never called
   `host_fetch`.
 - `relay commands [cmd_id] [--host H] [--open] [-n N]`: list commands or inspect

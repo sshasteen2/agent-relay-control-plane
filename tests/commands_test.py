@@ -330,9 +330,9 @@ async def main():
     queued_ids = [hosts.queue_command(H2, "status.get", {})["id"] for _ in range(100)]
     check("100 queued commands allowed for one host", len(queued_ids) == 100)
     expect_host_error(
-        "101st queued command for same host refused with bad_request",
+        "101st queued command for same host refused with rate_limited (429)",
         lambda: hosts.queue_command(H2, "status.get", {}),
-        code="bad_request",
+        code="rate_limited", status=429,
     )
     # Another host still has its own quota
     c_other = hosts.queue_command(H1, "status.get", {})

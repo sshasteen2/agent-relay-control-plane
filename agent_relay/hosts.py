@@ -806,8 +806,10 @@ def queue_command(
             (host,)).fetchone()[0]
         if queued_count >= MAX_QUEUED_COMMANDS_PER_HOST:
             raise HostError(
-                "bad_request",
-                f"Host '{host}' already has {MAX_QUEUED_COMMANDS_PER_HOST} queued commands.")
+                "rate_limited",
+                f"Host '{host}' already has {MAX_QUEUED_COMMANDS_PER_HOST} queued commands "
+                f"(the per-host limit); wait for delivery or cancel queued commands.",
+                429)
 
         con.execute(
             """INSERT INTO host_commands (
