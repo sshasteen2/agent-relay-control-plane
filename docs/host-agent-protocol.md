@@ -279,7 +279,8 @@ the host re-registered without the action).
 
 Commands targeting the same agent execute in issue order; different
 agents on one host may run in parallel. A host may have at most 100
-queued commands. `agent.prompt` carries text only, capped at 8 KB —
+queued commands. `agent.prompt` carries text only, capped at 8 KB
+(8,192 bytes of UTF-8: Python `len(text.encode())`, Go `len(text)`) —
 large payloads belong in files the agent can read, referenced by path,
 not inlined into the command.
 
