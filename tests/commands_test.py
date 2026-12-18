@@ -672,6 +672,25 @@ async def main():
               and (fetch_max - 0.3) <= dt_def < (fetch_max + 3.0),
               (code_def, r_def, round(dt_def, 2), fetch_max))
 
+    # 16b. Re-invite mid-wait: the old secret's fetch ends and gets none of the
+    # new invite's commands.
+    HR = f"cmd-hr-{RUN}"
+    tr = core.create_invite(HR)
+    hosts.mark_host_invite(HR)
+    code, _ = http_post(f"/a/{tr}/api/host_register", {
+        "v": 1, "name": HR, "os": "linux", "host_agent": "0.3.0",
+        "drivers": ["herdr"], "actions": ALL_ACTIONS})
+    old_fetch = asyncio.create_task(
+        asyncio.to_thread(http_post, f"/a/{tr}/api/host_fetch", {"v": 1, "wait_seconds": 5}))
+    await asyncio.sleep(0.35)
+    core.create_invite(HR)
+    hosts.mark_host_invite(HR)
+    c_new = hosts.queue_command(HR, "status.get", {})
+    code_old, r_old = await old_fetch
+    check("re-invite mid-wait: old secret's fetch is refused and gets no new commands",
+          code_old == 401 and hosts.get_command(c_new["id"])["state"] == "queued",
+          (code_old, r_old, hosts.get_command(c_new["id"])["state"]))
+
     # --- 17. Re-checks at fetch: expiry, invite_hash, ceiling, advertised actions
     # 17a. Expired command is closed as expired, never delivered
     c_exp_f = hosts.queue_command(HF, "status.get", {})

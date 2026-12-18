@@ -969,7 +969,14 @@ def expire_commands(now_ts: str | None = None) -> list[str]:
 
 
 
-def _claim_commands(host: str, *, touch_fetch: bool) -> list[dict]:
+def _invite_hash(host: str) -> str | None:
+    with _con() as con:
+        row = con.execute("SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+    return row["token_hash"] if row else None
+
+
+def _claim_commands(host: str, *, touch_fetch: bool,
+                    expect_hash: str | None = None) -> list[dict]:
     """Atomically check and claim all eligible queued commands for host.
     Re-checks expiry, invite_hash, tier_ceiling, and advertised actions inside
     BEGIN IMMEDIATE. Eligible commands move to 'delivered' (at-most-once) and
@@ -998,6 +1005,12 @@ def _claim_commands(host: str, *, touch_fetch: bool) -> list[dict]:
             raise HostError("unauthorized",
                             f"Host '{host}' has no active host invite.", 401)
         invite_hash = inv["token_hash"]
+        if expect_hash is not None and invite_hash != expect_hash:
+            # The host was re-invited while this fetch waited: the caller holds
+            # the old secret, so it must not receive the new invite's commands.
+            raise HostError("unauthorized",
+                            f"Host '{host}' was re-invited; this secret is no longer valid.",
+                            401)
 
         if touch_fetch:
             con.execute("UPDATE hosts SET last_fetch_at=? WHERE name=?", (ts, host))
@@ -1081,7 +1094,7 @@ def _claim_commands(host: str, *, touch_fetch: bool) -> list[dict]:
     return envelopes
 
 
-def _has_queued_or_invalid(host: str) -> bool:
+def _has_queued_or_invalid(host: str, expect_hash: str | None = None) -> bool:
     """Read-only poll check: True if host has a queued command or its invite/
     registration changed while waiting (so the fetch loop should wake up)."""
     with _con() as con:
@@ -1091,7 +1104,8 @@ def _has_queued_or_invalid(host: str) -> bool:
             return True
         if not con.execute("SELECT 1 FROM host_invites WHERE name=?", (host,)).fetchone():
             return True
-        if not con.execute("SELECT 1 FROM invites WHERE agent=?", (host,)).fetchone():
+        inv = con.execute("SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+        if inv is None or (expect_hash is not None and inv["token_hash"] != expect_hash):
             return True
         if not con.execute("SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone():
             return True
@@ -1123,7 +1137,8 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
                             "wait_seconds must be a non-negative number.")
         wait = min(float(wait_seconds), float(FETCH_MAX_SECONDS))
 
-    cmds = _claim_commands(host, touch_fetch=True)
+    start_hash = _invite_hash(host)
+    cmds = _claim_commands(host, touch_fetch=True, expect_hash=start_hash)
     if cmds or wait <= 0:
         return {"v": 1, "commands": cmds}
 
@@ -1134,8 +1149,8 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
         if remaining <= 0:
             return {"v": 1, "commands": []}
         await asyncio.sleep(min(FETCH_POLL_INTERVAL, remaining))
-        if _has_queued_or_invalid(host):
-            cmds = _claim_commands(host, touch_fetch=False)
+        if _has_queued_or_invalid(host, start_hash):
+            cmds = _claim_commands(host, touch_fetch=False, expect_hash=start_hash)
             if cmds:
                 return {"v": 1, "commands": cmds}
 
