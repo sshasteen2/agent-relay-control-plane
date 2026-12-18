@@ -212,7 +212,7 @@ with hosts._con() as con:
     check("host_commands has (host, state) index",
           "idx_host_commands_host_state" in cmd_indexes, cmd_indexes)
     check("host_escalations exists with expected columns",
-          {"host", "escalation_id", "agent", "kind", "text", "options", "ts", "created_at",
+          {"host", "escalation_id", "invite_hash", "agent", "kind", "text", "options", "ts", "created_at",
            "closed_at", "close_reason", "answered_by", "answer_command_id"}
           <= columns(con, "host_escalations"), columns(con, "host_escalations"))
     esc_indexes = {r[1] for r in con.execute("PRAGMA index_list(host_escalations)")}

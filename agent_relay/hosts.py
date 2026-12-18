@@ -134,6 +134,7 @@ MIGRATIONS = {
         """CREATE TABLE IF NOT EXISTS host_escalations (
                host TEXT NOT NULL,
                escalation_id TEXT NOT NULL,
+               invite_hash TEXT NOT NULL,
                agent TEXT NOT NULL,
                kind TEXT NOT NULL,
                text TEXT NOT NULL,
