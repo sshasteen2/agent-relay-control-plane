@@ -139,7 +139,7 @@ stay queued until it returns.
 **`host_fetch`** (v1 only, long poll):
 
 ```json
-// request (wait_seconds optional; capped by RELAY_FETCH_MAX_SECONDS, default 240)
+// request (wait_seconds optional; omitted = fetch_max_seconds, <= 0 = immediate; capped by RELAY_FETCH_MAX_SECONDS, default 240)
 { "v": 1, "wait_seconds": 60 }
 // reply (§5 command envelopes in issue order)
 { "v": 1, "commands": [
@@ -150,7 +150,9 @@ stay queued until it returns.
 { "v": 1, "commands": [] }
 ```
 
-On timeout `host_fetch` returns an empty list and the host agent simply
+When `wait_seconds` is omitted, the hub long-polls up to
+`fetch_max_seconds`; `0` or a negative value returns immediately. On
+timeout `host_fetch` returns an empty list and the host agent simply
 loops.
 
 **`host_result`** (v1 only):
@@ -165,9 +167,10 @@ loops.
 
 `outcome` must be one of the closed set in §7. For an `agent.answer`
 whose dialog is gone, the host reports `outcome: "failed"` with
-`detail: "stale_escalation"`. An unknown id, another host's id, a
-command that has not been delivered, or an outcome outside the set is
-refused with `bad_request`.
+`detail: "stale_escalation"`. An unknown id or another host's id returns
+the exact same `bad_request` (so ids are not an oracle); a command that
+has not been delivered or an outcome outside the set is also refused
+with `bad_request`.
 
 **`host_escalate`** (v1 only) — sends the §6 card plus `v`:
 
@@ -184,18 +187,8 @@ refused with `bad_request`.
 ```
 
 The hub dedupes on `(host, escalation_id)`; a repeat returns
-`duplicate: true` without opening a second card or alert.
-
-A host agent may discover agents however its machine allows — a local
-multiplexer like herdr, or the harnesses' own session stores. Store
-discovery names sessions `harness@<id>` so they can't collide with
-pane-named ones, and reports only states the store can prove: fresh
-store activity is `working`; anything quieter is `idle` only where a
-live process backs it, and never more sessions than there are
-processes. Agents keep privacy in mind too — a store path or encoded
-project directory in `detail` would expose the machine's layout to
-every reader of the status view, so discovery-driven rows carry no
-detail beyond what the name already says.
+`duplicate: true` without opening a second card or alert. The host's
+`ts` is informational; the hub records its own receive time (per §4).
 
 ## 4. Status report (heartbeat)
 
@@ -221,8 +214,8 @@ two halves of the project.
   (see §6); `done` means the agent exited cleanly; `dropped` means its
   process is gone while the host is still up. While an open escalation
   exists for a `(host, agent)` pair, the hub suppresses the heartbeat's
-  "newly blocked" alert; normal alerts resume when the escalation
-  closes.
+  "newly blocked" alert; normal alerts resume when the escalation closes
+  (see §6).
 - Optional fields when known: `detail` (free text, e.g. a pane id) and
   `accepts_mid_turn_input` (bool), per `docs/harness-capabilities.md`.
 - Hosts don't report `since`; the hub computes it per state transition
@@ -234,11 +227,23 @@ two halves of the project.
 - All timestamps the hub records are UTC ISO-8601. The hub orders by
   its own receive time, never by host clocks — they skew and lie.
 
+A host agent may discover agents however its machine allows — a local
+multiplexer like herdr, or the harnesses' own session stores. Store
+discovery names sessions `harness@<id>` so they can't collide with
+pane-named ones, and reports only states the store can prove: fresh
+store activity is `working`; anything quieter is `idle` only where a
+live process backs it, and never more sessions than there are
+processes. Agents keep privacy in mind too — a store path or encoded
+project directory in `detail` would expose the machine's layout to
+every reader of the status view, so discovery-driven rows carry no
+detail beyond what the name already says.
+
 ## 5. Commands
 
 The hub queues commands per host; the host agent fetches, executes and
-acks. Issuing and answering are human-only through the relay CLI (no
-agent issuing at any tier, and no REST or MCP issuing tools). Envelope:
+acks. Issuing and answering require an owner-class credential; today
+only the relay CLI holds one (so in phase 1 there is no agent issuing at
+any tier, and no REST or MCP issuing tools). Envelope:
 
 ```json
 {
@@ -257,7 +262,7 @@ agent issuing at any tier, and no REST or MCP issuing tools). Envelope:
 
 | Tier | Actions | Notes |
 |---|---|---|
-| 1 — view | `status.get` | safe everywhere; host sends an immediate heartbeat and acks `applied` (results stay payload-free) |
+| 1 — view | `status.get` | safe everywhere; host sends an immediate heartbeat first, then `host_result: applied` (results stay payload-free); targets no agent so exempt from per-agent ordering |
 | 2 — interact | `agent.wake`, `agent.prompt`, `agent.interrupt` | prompt is state-gated; outcome can be "unknown"; interrupt ends the current turn only |
 | 3 — lifecycle | `agent.start`, `agent.stop` | changes what runs on a machine; `stop` ends the process |
 | 4 — human only | `agent.answer` | see §6; never executed autonomously; not limited by `tier_ceiling` |
@@ -279,12 +284,16 @@ agent reports its supported actions at `register` so the hub can decline
 early (`unsupported_action` at queue time, or `unsupported` at fetch if
 the host re-registered without the action).
 
-Commands targeting the same agent execute in issue order; different
-agents on one host may run in parallel. A host may have at most 100
-queued commands. `agent.prompt` carries text only, capped at 8 KB
-(8,192 bytes of UTF-8: Python `len(text.encode())`, Go `len(text)`) —
-large payloads belong in files the agent can read, referenced by path,
-not inlined into the command.
+The host runs commands for the same agent serially in fetch order; it
+may issue a new `host_fetch` while earlier commands are still executing
+only if that per-agent order holds — draining the batch first is the
+simple way. Different agents on one host may run in parallel, and
+`status.get` targets no agent so it is exempt from per-agent ordering.
+A host may have at most 100 queued commands; queuing past the cap is
+refused with `rate_limited` and a clear message. `agent.prompt` carries
+text only, capped at 8 KB (8,192 bytes of UTF-8, a payload limit: Python
+`len(text.encode())`, Go `len(text)`) — large payloads belong in files
+the agent can read, referenced by path, not inlined into the command.
 
 ## 6. Escalation and answers
 
@@ -310,8 +319,8 @@ When an actuator reports `blocked`, the host agent escalates via
   Any unknown `risk` value is treated as `"standing-permission"`, so a
   mistake fails safe.
 - **Card limits.** Anything over a limit is refused with `bad_request`,
-  never cut. Lengths are counted in Unicode characters (Python `len()`,
-  Go `utf8.RuneCountInString`):
+  never cut. Lengths are counted in Unicode characters (display limits:
+  Python `len()`, Go `utf8.RuneCountInString`):
   - `text`: at most 2,000 characters
   - `options`: 1 to 8 entries
   - option `id`: at most 64 characters, `[a-z0-9_-]`, unique within
@@ -321,7 +330,13 @@ When an actuator reports `blocked`, the host agent escalates via
   - free-text answer (`relay answer --text`): at most 2,000 characters
 - While an open escalation exists for a `(host, agent)` pair, the hub
   suppresses the heartbeat's "newly blocked" alert; normal alerts resume
-  once the escalation closes.
+  once the escalation closes. The hub closes an open escalation when its
+  answer is applied, when `ignore` is chosen, when a heartbeat reports
+  that agent in any state other than `blocked`, or when the host is
+  revoked, forgotten, or re-invited. If an answer is already in flight
+  when a heartbeat unblocks the agent, the host still re-checks state at
+  delivery and reports `outcome: "failed"` with
+  `detail: "stale_escalation"`.
 - The `answer` command (`agent.answer` with `escalation_id` + `option`
   or free text) is tier 4: issued by a human client, delivered through
   the state-gated actuator, audited with the responder's identity. One
@@ -334,9 +349,7 @@ When an actuator reports `blocked`, the host agent escalates via
   `detail: "stale_escalation"` once the agent is no longer blocked. The
   host agent never declines on a timer — only a human closes a question.
 
-### Generic blocked cards (proposed — pending #21)
-
-*Status: proposed in #21, awaiting confirmation before implementation.*
+### Generic blocked cards
 
 For drivers that detect a blocked agent without dialog text or
 structured options (such as herdr's socket API), the host may send a
@@ -344,7 +357,9 @@ generic card with `"kind": "blocked"` and options from `wake`,
 `prompt`, `interrupt`, and `ignore`:
 
 - The card offers only the actions the host advertises and its
-  `tier_ceiling` allows (plus `ignore`).
+  `tier_ceiling` allows (plus `ignore`). At the default `tier_ceiling`
+  of 1 only `ignore` is offered, so the card notes that options were
+  withheld by the ceiling and how to raise it (`relay host-ceiling`).
 - Rather than queuing `agent.answer` (tier 4, which bypasses
   `tier_ceiling`), the hub maps the chosen option to the corresponding
   real command (`agent.wake`, `agent.prompt` with `--text`, or
@@ -358,17 +373,20 @@ generic card with `"kind": "blocked"` and options from `wake`,
 
 - **Delivery is at most once.** `host_fetch` claims commands as
   `delivered` inside the same transaction that hands them out, and the
-  hub never redelivers them. If no `host_result` arrives within
+  hub never redelivers them — including when a fetch reply is lost in
+  transit after the hub commits the claim, which leaves the command
+  `delivered` without a result. If no `host_result` arrives within
   `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600), the hub alerts the
-  human once; the command stays `delivered` so a late `host_result` is
-  still accepted. Command ids are unique (the host agent may dedupe in
-  memory within a run, without needing persistent dedupe across
-  restarts).
+  human once as the backstop; the command stays `delivered` so a late
+  `host_result` is still accepted. Command ids are unique (the host
+  agent may dedupe in memory within a run, without needing persistent
+  dedupe across restarts).
 - `outcome` is a closed set: `applied`, `rejected` (with `reason`),
   `expired`, `unsupported`, `failed` (with `detail`), or — for
   `agent.prompt` — `submitted-unknown`: the actuator submitted but the
-  turn's fate is unproven. `submitted-unknown` is never retried
-  automatically; a human decides whether to resend.
+  turn's fate is unproven (including when `agent.prompt` hits its
+  `timeout_s`). `submitted-unknown` is never retried automatically; a
+  human decides whether to resend.
 - **Hub-recorded outcomes.** When a command cannot be delivered, the hub
   closes it directly and alerts the human:
   - `expired`: `expires_at` or TTL passed (at fetch or by the watchdog).
@@ -382,7 +400,9 @@ generic card with `"kind": "blocked"` and options from `wake`,
   (default 3600). The issuer may pass a shorter `--expires`, never a
   longer one, so `expires_at = min(requested, issued + TTL)`. Expired
   commands are never delivered late: enforced at fetch and by the hub's
-  watchdog, which closes them as `expired` and alerts the issuer.
+  watchdog, which closes them as `expired` and alerts the issuer. The
+  hub's fetch-time check is authoritative; the host does not enforce
+  `expires_at` itself (host clocks skew and lie, §4).
 - **Idempotent acks.** `host_result` is idempotent: re-sending a result
   for the same command id changes nothing and echoes the stored outcome.
 
