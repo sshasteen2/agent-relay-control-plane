@@ -331,6 +331,26 @@ When an actuator reports `blocked`, the host agent escalates via
   `detail: "stale_escalation"` once the agent is no longer blocked. The
   host agent never declines on a timer — only a human closes a question.
 
+### Generic blocked cards (proposed — pending #21)
+
+*Status: proposed in #21, awaiting confirmation before implementation.*
+
+For drivers that detect a blocked agent without dialog text or
+structured options (such as herdr's socket API), the host may send a
+generic card with `"kind": "blocked"` and options from `wake`,
+`prompt`, `interrupt`, and `ignore`:
+
+- The card offers only the actions the host advertises and its
+  `tier_ceiling` allows (plus `ignore`).
+- Rather than queuing `agent.answer` (tier 4, which bypasses
+  `tier_ceiling`), the hub maps the chosen option to the corresponding
+  real command (`agent.wake`, `agent.prompt` with `--text`, or
+  `agent.interrupt`), running the usual `tier_ceiling` and advertised-
+  `actions` checks.
+- Choosing `ignore` closes the card without queuing a command.
+- `agent.answer` stays reserved for real dialog cards
+  (`"kind": "question"`).
+
 ## 7. Outcomes, idempotency, retries
 
 - **Delivery is at most once.** `host_fetch` claims commands as
