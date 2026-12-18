@@ -110,7 +110,9 @@ the invite identity maps to a stable `host_id`, so reconnects and full
 reboots resume the same identity and the same queued commands — nothing
 comes back as a new host. Commands are bound to the host invite's
 `token_hash` when queued, and `host_fetch` delivers a command only if
-the invite's hash still matches. Revoking the invite, forgetting the
+the invite's hash still matches. Escalations record the same hash when
+opened, and a card whose hash no longer matches counts as closed: it
+takes no answer and suppresses no alerts. Revoking the invite, forgetting the
 host, or re-inviting (with or without `--host`) closes queued commands
 as `rejected` (with reason), closes open escalations, and resets
 `tier_ceiling` to 1; any command already delivered without a result
