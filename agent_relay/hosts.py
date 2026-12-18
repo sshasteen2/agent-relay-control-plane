@@ -109,6 +109,46 @@ MIGRATIONS = {
     2: [  # labels
         ("hosts", "labels", "TEXT"),           # JSON object; NULL = none
     ],
+    3: [  # commands & escalations (#21)
+        """CREATE TABLE IF NOT EXISTS host_commands (
+               id TEXT PRIMARY KEY,
+               host TEXT NOT NULL,
+               invite_hash TEXT NOT NULL,
+               agent TEXT,
+               action TEXT NOT NULL,
+               tier INTEGER NOT NULL,
+               args TEXT NOT NULL DEFAULT '{}',
+               issued_by TEXT NOT NULL,
+               issued_at TEXT NOT NULL,
+               expires_at TEXT NOT NULL,
+               state TEXT NOT NULL DEFAULT 'queued',
+               delivered_at TEXT,
+               completed_at TEXT,
+               outcome TEXT,
+               reason TEXT,
+               detail TEXT,
+               escalation_id TEXT,
+               overdue_alerted_at TEXT)""",
+        """CREATE INDEX IF NOT EXISTS idx_host_commands_host_state
+               ON host_commands (host, state)""",
+        """CREATE TABLE IF NOT EXISTS host_escalations (
+               host TEXT NOT NULL,
+               escalation_id TEXT NOT NULL,
+               agent TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               text TEXT NOT NULL,
+               options TEXT NOT NULL,
+               ts TEXT,
+               created_at TEXT NOT NULL,
+               closed_at TEXT,
+               close_reason TEXT,
+               answered_by TEXT,
+               answer_command_id TEXT,
+               PRIMARY KEY (host, escalation_id))""",
+        """CREATE INDEX IF NOT EXISTS idx_host_escalations_host_agent
+               ON host_escalations (host, agent)""",
+        ("hosts", "last_fetch_at", "TEXT"),    # UTC ISO-8601; NULL until first host_fetch
+    ],
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
