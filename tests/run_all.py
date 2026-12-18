@@ -24,9 +24,11 @@ URL = f"http://127.0.0.1:{PORT}"
 PLAN = [
     ("local", "tests/smoke_test.py"),
     ("local", "tests/hosts_test.py"),
+    ("local", "tests/commands_test.py"),
     ("local", "tests/migration_test.py"),  # uses its own databases, not the relay's
     ("public", "tests/public_test.py"),
     ("public", "tests/hosts_test.py"),
+    ("public", "tests/commands_test.py"),
 ]
 
 
