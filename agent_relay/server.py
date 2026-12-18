@@ -201,6 +201,17 @@ def _host_call(action: str, ctx: Context | None, host: str, v, fn) -> dict:
         return hosts.error_body(e, v)
 
 
+async def _host_call_async(action: str, ctx: Context | None, host: str, v, fn) -> dict:
+    """Async variant of _host_call for long-polling host tools."""
+    headers = ctx.headers if ctx is not None else None
+    verified = headers.get(IDENTITY_HEADER) if headers else None
+    try:
+        return await fn(_host_only(verified, host))
+    except core.RelayError as e:
+        hosts.audit_refusal(verified, action, host or verified or "", str(e))
+        return hosts.error_body(e, v)
+
+
 @mcp.tool()
 def host_register(ctx: Context, v: int = 0, name: str = "", os: str = "",
                   host_agent: str = "", drivers: list[str] | None = None,
@@ -225,6 +236,28 @@ def host_heartbeat(ctx: Context, agents: list[dict] | None = None,
 
 
 @mcp.tool()
+async def host_fetch(ctx: Context, wait_seconds: float | None = None,
+                     v: int = 0, host: str = "") -> dict:
+    """For host agents (v1 only): long-poll for queued commands for this machine.
+    wait_seconds is optional and capped by RELAY_FETCH_MAX_SECONDS."""
+    return await _host_call_async(
+        "host_fetch", ctx, host, v,
+        lambda h: hosts.host_fetch(h, wait_seconds=wait_seconds, v=v))
+
+
+@mcp.tool()
+def host_result(ctx: Context, id: str = "", outcome: str = "",
+                reason: str = "", detail: str = "",
+                v: int = 0, host: str = "") -> dict:
+    """For host agents (v1 only): report the outcome of a delivered command.
+    Idempotent: re-sending a result for the same command id echoes the stored outcome."""
+    return _host_call(
+        "host_result", ctx, host, v,
+        lambda h: hosts.host_result(h, id=id, outcome=outcome,
+                                    reason=reason, detail=detail, v=v))
+
+
+@mcp.tool()
 def list_hosts() -> list[dict]:
     """Every connected machine, whether it's up, and the agents running on it."""
     return hosts.list_hosts()
@@ -244,7 +277,8 @@ REST_TOOLS = {name: getattr(core, name) for name in (
     "read_messages", "wait_for_messages", "list_threads", "read_thread", "claim",
     "release", "list_claims", "log_event", "get_digest", "export_transcript")}
 REST_TOOLS.update({name: getattr(hosts, name) for name in (
-    "host_register", "host_heartbeat", "list_hosts", "list_status")})
+    "host_register", "host_heartbeat", "host_fetch", "host_result",
+    "list_hosts", "list_status")})
 
 
 @mcp.custom_route("/api", methods=["GET"])

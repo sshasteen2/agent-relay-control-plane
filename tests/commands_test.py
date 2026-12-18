@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -56,6 +57,24 @@ def http_get(path):
             return r.status, json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"null")
+
+
+def http_post(path, body=None, headers=None, timeout=15):
+    data_bytes = json.dumps(body).encode() if body is not None else b"{}"
+    hdrs = {"Content-Type": "application/json", **(headers or {})}
+    req = urllib.request.Request(BASE + path, data=data_bytes, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"null")
+
+
+def mcp_data(result):
+    if getattr(result, "structuredContent", None) is not None:
+        return result.structuredContent.get("result", result.structuredContent)
+    text = "".join(getattr(b, "text", "") for b in result.content)
+    return json.loads(text) if text else None
 
 
 def cli(*args):
@@ -440,9 +459,10 @@ async def main():
             with hosts._con() as con:
                 con.execute("SELECT COUNT(*) FROM host_commands").fetchone()
             hosts.expire_commands()
+            hosts.check_overdue_commands()
             v_after = observer.execute("PRAGMA data_version").fetchone()[0]
             observer.close()
-            check("opening _con() and expire_commands() with nothing due performs zero writes",
+            check("opening _con(), expire_commands() and check_overdue_commands() with nothing due perform zero writes",
                   v_before == v_after, (v_before, v_after))
 
             # Sabotage check: adding a dummy column must not break named-column INSERTs
@@ -454,8 +474,389 @@ async def main():
         finally:
             core.DB_PATH = orig_db
 
-    # Cleanup throwaway hosts
-    for h in (H1, H2, H3):
+    # --- 13. host_register advertises fetch_max_seconds on v1 only; REST /api & MCP expose fetch/result
+    HF = f"cmd-hf-{RUN}"
+    HF2 = f"cmd-hf2-{RUN}"
+    HF_UNREG = f"cmd-unreg-{RUN}"
+    AGENT_CALLER = f"cmd-ag-{RUN}"
+
+    tf = core.create_invite(HF)
+    hosts.mark_host_invite(HF)
+    tf2 = core.create_invite(HF2)
+    hosts.mark_host_invite(HF2)
+    t_unreg = core.create_invite(HF_UNREG)
+    hosts.mark_host_invite(HF_UNREG)
+    t_agent = core.create_invite(AGENT_CALLER)
+
+    code, reg_v1 = http_post(f"/a/{tf}/api/host_register", {
+        "v": 1, "name": HF, "os": "linux", "host_agent": "0.3.0",
+        "drivers": ["herdr"], "actions": ALL_ACTIONS,
+    })
+    fetch_max = reg_v1.get("fetch_max_seconds") if isinstance(reg_v1, dict) else None
+    check("v1 host_register includes fetch_max_seconds",
+          code == 200 and isinstance(fetch_max, int) and fetch_max == hosts.FETCH_MAX_SECONDS,
+          (code, reg_v1))
+
+    code, reg_v0 = http_post(f"/a/{tf2}/api/host_register", {
+        "v": 0, "platform": "linux", "agent_version": "0.0.1",
+    })
+    check("v0 host_register omits fetch_max_seconds",
+          code == 200 and "fetch_max_seconds" not in reg_v0, (code, reg_v0))
+
+    # Re-register HF2 as v1 for later tests
+    code, _ = http_post(f"/a/{tf2}/api/host_register", {
+        "v": 1, "name": HF2, "os": "linux", "host_agent": "0.3.0",
+        "drivers": ["herdr"], "actions": ALL_ACTIONS,
+    })
+    check("HF2 v1 register succeeds", code == 200, code)
+
+    code, api_info2 = http_get(f"/a/{tf}/api")
+    rest_tools2 = set((api_info2 or {}).get("tools", {}))
+    check("GET /api exposes host_fetch and host_result",
+          {"host_fetch", "host_result"} <= rest_tools2, rest_tools2)
+
+    # --- 14. Auth, versioning, unknown fields, and unregistered host on host_fetch & host_result
+    code, r = http_post("/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("REST host_fetch without invite refused with 401 unauthorized",
+          code == 401 and r["error"]["code"] == "unauthorized", (code, r))
+    code, r = http_post("/api/host_result", {"v": 1, "id": "cmd_x", "outcome": "applied"})
+    check("REST host_result without invite refused with 401 unauthorized",
+          code == 401 and r["error"]["code"] == "unauthorized", (code, r))
+
+    bogus_hdr = {"Authorization": f"Bearer bogus-step4-{RUN}"}
+    code, r = http_post("/api/host_fetch", {"v": 1, "wait_seconds": 0}, headers=bogus_hdr)
+    check("REST host_fetch with bogus Bearer token refused with 401",
+          code == 401 and r["error"]["code"] == "unauthorized", (code, r))
+
+    code, r = http_post(f"/a/{t_agent}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("REST host_fetch with agent invite refused with 403 unauthorized",
+          code == 403 and r["error"]["code"] == "unauthorized", (code, r))
+    code, r = http_post(f"/a/{t_agent}/api/host_result",
+                        {"v": 1, "id": "cmd_x", "outcome": "applied"})
+    check("REST host_result with agent invite refused with 403 unauthorized",
+          code == 403 and r["error"]["code"] == "unauthorized", (code, r))
+
+    # v0 calls get unsupported_version in v0's flat string error shape
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 0, "wait_seconds": 0})
+    check("v0 host_fetch gets 400 flat string unsupported_version",
+          code == 400 and isinstance(r.get("error"), str)
+          and "unsupported_version" in r["error"], (code, r))
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"wait_seconds": 0})
+    check("omitted-v host_fetch gets 400 flat string unsupported_version",
+          code == 400 and isinstance(r.get("error"), str)
+          and "unsupported_version" in r["error"], (code, r))
+    code, r = http_post(f"/a/{tf}/api/host_result",
+                        {"v": 0, "id": "cmd_x", "outcome": "applied"})
+    check("v0 host_result gets 400 flat string unsupported_version",
+          code == 400 and isinstance(r.get("error"), str)
+          and "unsupported_version" in r["error"], (code, r))
+
+    # Unknown version gets structured unsupported_version with versions list
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 99, "wait_seconds": 0})
+    check("v=99 host_fetch gets structured unsupported_version with versions",
+          code == 400 and isinstance(r.get("error"), dict)
+          and r["error"]["code"] == "unsupported_version"
+          and r["error"]["versions"] == [0, 1], (code, r))
+
+    # Unregistered host invite gets unknown_host
+    code, r = http_post(f"/a/{t_unreg}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("unregistered host_fetch gets 400 unknown_host",
+          code == 400 and r["error"]["code"] == "unknown_host", (code, r))
+
+    # Invalid wait_seconds refused
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": -1})
+    check("negative wait_seconds refused with bad_request",
+          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": True})
+    check("bool wait_seconds refused with bad_request",
+          code == 400 and r["error"]["code"] == "bad_request", (code, r))
+
+    # Unknown fields ignored on REST host_fetch (also sets last_fetch_at)
+    code, r = http_post(f"/a/{tf}/api/host_fetch",
+                        {"v": 1, "wait_seconds": 0, "future_field": "ignored"})
+    check("host_fetch ignores unknown fields and returns empty commands list",
+          code == 200 and r == {"v": 1, "commands": []}, (code, r))
+    hf_row = next(h for h in hosts.list_hosts() if h["name"] == HF)
+    check("host_fetch sets hosts.last_fetch_at", hf_row.get("last_fetch_at") is not None, hf_row)
+
+    # CLI relay command no longer warns after host has called host_fetch
+    r_cli = cli("command", HF, "status.get")
+    check("CLI relay command does not warn after host has fetched",
+          r_cli.returncode == 0 and "never called host_fetch" not in r_cli.stderr,
+          (r_cli.returncode, r_cli.stdout, r_cli.stderr))
+    # Drain that queued status.get
+    code, drain = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("drain single command from HF", code == 200 and len(drain["commands"]) == 1, (code, drain))
+
+    # --- 15. Issue order, at-most-once delivery, and concurrent fetches get disjoint sets
+    hosts.set_tier_ceiling(HF, 2)
+    c_ord1 = hosts.queue_command(HF, "status.get", {})
+    c_ord2 = hosts.queue_command(HF, "agent.wake", {"agent": "scribe"})
+    c_ord3 = hosts.queue_command(HF, "agent.prompt", {"agent": "scribe", "text": "check in"})
+
+    code, r = http_post("/api/host_fetch", {"v": 1, "wait_seconds": 0},
+                        headers={"Authorization": f"Bearer {tf}"})
+    cmds = r.get("commands", []) if isinstance(r, dict) else []
+    check("host_fetch over Bearer delivers commands in issue order",
+          code == 200 and [c["id"] for c in cmds] == [c_ord1["id"], c_ord2["id"], c_ord3["id"]],
+          (code, r))
+    env0 = cmds[0]
+    check("command envelope has all spec section 5 fields",
+          set(env0.keys()) == {"v", "id", "action", "args", "tier", "issued_by", "ts", "expires_at"}
+          and env0["v"] == 1 and env0["action"] == "status.get"
+          and env0["tier"] == 1 and env0["issued_by"] == "human", env0)
+    # Second fetch gets nothing (at most once)
+    code, r2 = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("at-most-once: second fetch returns empty list",
+          code == 200 and r2 == {"v": 1, "commands": []}, (code, r2))
+
+    # Concurrent fetches get disjoint sets
+    conc_ids = [hosts.queue_command(HF, "status.get", {})["id"] for _ in range(6)]
+    res_a, res_b = await asyncio.gather(
+        asyncio.to_thread(http_post, f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0}),
+        asyncio.to_thread(http_post, f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0}),
+    )
+    ids_a = [c["id"] for c in res_a[1].get("commands", [])]
+    ids_b = [c["id"] for c in res_b[1].get("commands", [])]
+    check("two concurrent fetches get disjoint sets covering all queued commands once",
+          res_a[0] == 200 and res_b[0] == 200
+          and set(ids_a).isdisjoint(set(ids_b))
+          and sorted(ids_a + ids_b) == sorted(conc_ids),
+          (ids_a, ids_b, conc_ids))
+
+    # --- 16. Long poll: early return on mid-wait command, timeout returns [], wait_seconds capped
+    t0 = time.monotonic()
+    async def queue_delayed():
+        await asyncio.sleep(0.35)
+        return hosts.queue_command(HF, "status.get", {})
+
+    fetch_task = asyncio.create_task(
+        asyncio.to_thread(http_post, f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 5})
+    )
+    q_mid = await queue_delayed()
+    code_mid, r_mid = await fetch_task
+    dt_mid = time.monotonic() - t0
+    check("long poll returns early when command arrives mid-wait",
+          code_mid == 200 and [c["id"] for c in r_mid["commands"]] == [q_mid["id"]]
+          and dt_mid < 2.0,
+          (code_mid, r_mid, round(dt_mid, 2)))
+
+    t0 = time.monotonic()
+    code_to, r_to = await asyncio.to_thread(
+        http_post, f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0.4}
+    )
+    dt_to = time.monotonic() - t0
+    check("long poll returns [] on timeout",
+          code_to == 200 and r_to == {"v": 1, "commands": []} and 0.3 <= dt_to < 2.5,
+          (code_to, r_to, round(dt_to, 2)))
+
+    if fetch_max is not None and fetch_max <= 5:
+        t0 = time.monotonic()
+        code_cap, r_cap = await asyncio.to_thread(
+            http_post, f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": fetch_max + 60}
+        )
+        dt_cap = time.monotonic() - t0
+        check("wait_seconds is capped at fetch_max_seconds",
+              code_cap == 200 and r_cap == {"v": 1, "commands": []}
+              and (fetch_max - 0.3) <= dt_cap < (fetch_max + 3.0),
+              (code_cap, r_cap, round(dt_cap, 2), fetch_max))
+
+        # Omitting wait_seconds uses default (capped by fetch_max_seconds)
+        t0 = time.monotonic()
+        code_def, r_def = await asyncio.to_thread(
+            http_post, f"/a/{tf}/api/host_fetch", {"v": 1}
+        )
+        dt_def = time.monotonic() - t0
+        check("omitted wait_seconds long-polls using default (capped by fetch_max_seconds)",
+              code_def == 200 and r_def == {"v": 1, "commands": []}
+              and (fetch_max - 0.3) <= dt_def < (fetch_max + 3.0),
+              (code_def, r_def, round(dt_def, 2), fetch_max))
+
+    # --- 17. Re-checks at fetch: expiry, invite_hash, ceiling, advertised actions
+    # 17a. Expired command is closed as expired, never delivered
+    c_exp_f = hosts.queue_command(HF, "status.get", {})
+    past_ts = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(timespec="seconds")
+    with hosts._con() as con:
+        con.execute("UPDATE host_commands SET expires_at=? WHERE id=?", (past_ts, c_exp_f["id"]))
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("expired command never delivered at fetch and closed as expired",
+          code == 200 and r["commands"] == []
+          and hosts.get_command(c_exp_f["id"])["outcome"] == "expired",
+          (code, r, hosts.get_command(c_exp_f["id"])))
+
+    # 17b. Invite hash mismatch is rejected, never delivered
+    c_inv_f = hosts.queue_command(HF, "status.get", {})
+    with hosts._con() as con:
+        con.execute("UPDATE host_commands SET invite_hash='stale-hash' WHERE id=?",
+                    (c_inv_f["id"],))
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("invite_hash mismatch rejected at fetch and never delivered",
+          code == 200 and r["commands"] == []
+          and hosts.get_command(c_inv_f["id"])["outcome"] == "rejected"
+          and hosts.get_command(c_inv_f["id"])["reason"] == "invite_mismatch",
+          (code, r, hosts.get_command(c_inv_f["id"])))
+
+    # 17c. Ceiling lowered (even if queued row remained) -> rejected at fetch; tier 4 still delivers
+    hosts.set_tier_ceiling(HF, 2)
+    c_ceil_f = hosts.queue_command(HF, "agent.wake", {"agent": "scribe"})
+    c_t4_f = hosts.queue_command(HF, "agent.answer", {"escalation_id": "esc_f1", "option": "yes"})
+    with hosts._con() as con:
+        con.execute("UPDATE hosts SET tier_ceiling=1 WHERE name=?", (HF,))
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("fetch re-checks ceiling (rejects tier 2 at ceiling 1, still delivers tier 4)",
+          code == 200 and [c["id"] for c in r["commands"]] == [c_t4_f["id"]]
+          and hosts.get_command(c_ceil_f["id"])["outcome"] == "rejected"
+          and hosts.get_command(c_ceil_f["id"])["reason"] == "ceiling_lowered",
+          (code, r, hosts.get_command(c_ceil_f["id"])))
+
+    # 17d. Host re-registers without action -> unsupported at fetch
+    hosts.set_tier_ceiling(HF, 2)
+    c_unsup_f = hosts.queue_command(HF, "agent.wake", {"agent": "scribe"})
+    http_post(f"/a/{tf}/api/host_register", {
+        "v": 1, "name": HF, "os": "linux", "host_agent": "0.3.0",
+        "drivers": ["herdr"], "actions": ["status.get"],
+    })
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("re-registering without action closes queued command as unsupported at fetch",
+          code == 200 and r["commands"] == []
+          and hosts.get_command(c_unsup_f["id"])["outcome"] == "unsupported",
+          (code, r, hosts.get_command(c_unsup_f["id"])))
+    # Restore actions on HF
+    http_post(f"/a/{tf}/api/host_register", {
+        "v": 1, "name": HF, "os": "linux", "host_agent": "0.3.0",
+        "drivers": ["herdr"], "actions": ALL_ACTIONS,
+    })
+
+    # --- 18. host_result: all outcomes, idempotency, unknown fields, and bad_request errors
+    for out_val in hosts.COMMAND_OUTCOMES:
+        c_o = hosts.queue_command(HF, "status.get", {})
+        http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+        code, rr = http_post(f"/a/{tf}/api/host_result", {
+            "v": 1, "id": c_o["id"], "outcome": out_val,
+            "reason": "r" if out_val == "rejected" else "",
+            "detail": "d" if out_val == "failed" else "",
+            "extra_ignored": 123,
+        })
+        stored = hosts.get_command(c_o["id"])
+        check(f"host_result accepts outcome={out_val!r}",
+              code == 200 and rr == {"v": 1, "ok": True, "id": c_o["id"], "outcome": out_val}
+              and stored["state"] == "closed" and stored["outcome"] == out_val,
+              (code, rr, stored))
+
+    # Idempotency: duplicate host_result with different outcome is a no-op and echoes stored
+    c_idem = hosts.queue_command(HF, "status.get", {})
+    http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    code1, rr1 = http_post(f"/a/{tf}/api/host_result", {
+        "v": 1, "id": c_idem["id"], "outcome": "applied", "detail": "done",
+    })
+    code2, rr2 = http_post(f"/a/{tf}/api/host_result", {
+        "v": 1, "id": c_idem["id"], "outcome": "failed", "detail": "late overwrite attempt",
+    })
+    stored_idem = hosts.get_command(c_idem["id"])
+    check("duplicate host_result is idempotent and does not overwrite stored outcome",
+          code1 == 200 and code2 == 200 and rr2["outcome"] == "applied"
+          and stored_idem["outcome"] == "applied" and stored_idem["detail"] == "done",
+          (code1, rr1, code2, rr2, stored_idem))
+
+    # Refused with bad_request: unknown id, another host's id, undelivered, never-delivered closed, bad outcome
+    code, rr = http_post(f"/a/{tf}/api/host_result",
+                         {"v": 1, "id": "cmd_does_not_exist", "outcome": "applied"})
+    check("host_result unknown id -> 400 bad_request",
+          code == 400 and rr["error"]["code"] == "bad_request", (code, rr))
+
+    c_hf2 = hosts.queue_command(HF2, "status.get", {})
+    http_post(f"/a/{tf2}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    code, rr = http_post(f"/a/{tf}/api/host_result",
+                         {"v": 1, "id": c_hf2["id"], "outcome": "applied"})
+    check("host_result for another host's command -> 400 bad_request",
+          code == 400 and rr["error"]["code"] == "bad_request", (code, rr))
+
+    c_undel = hosts.queue_command(HF, "status.get", {})
+    code, rr = http_post(f"/a/{tf}/api/host_result",
+                         {"v": 1, "id": c_undel["id"], "outcome": "applied"})
+    check("host_result for queued (undelivered) command -> 400 bad_request",
+          code == 400 and rr["error"]["code"] == "bad_request", (code, rr))
+    hosts.cancel_command(c_undel["id"])
+    code, rr = http_post(f"/a/{tf}/api/host_result",
+                         {"v": 1, "id": c_undel["id"], "outcome": "applied"})
+    check("host_result for cancelled (never-delivered) command -> 400 bad_request",
+          code == 400 and rr["error"]["code"] == "bad_request", (code, rr))
+
+    code, rr = http_post(f"/a/{tf2}/api/host_result",
+                         {"v": 1, "id": c_hf2["id"], "outcome": "made_up"})
+    check("host_result bad outcome -> 400 bad_request",
+          code == 400 and rr["error"]["code"] == "bad_request", (code, rr))
+
+    # --- 19. Overdue-result alert fires once; late host_result still accepted; MCP round-trip; revoked invite
+    # Overdue-result alert on c_hf2 (still delivered)
+    overdue_ts = (datetime.now(timezone.utc)
+                  + timedelta(seconds=hosts.COMMAND_RESULT_ALERT_SECONDS + 10)).isoformat(
+        timespec="seconds")
+    alerted1 = hosts.check_overdue_commands(now_ts=overdue_ts)
+    check("check_overdue_commands alerts once for delivered command past threshold",
+          c_hf2["id"] in alerted1
+          and hosts.get_command(c_hf2["id"])["overdue_alerted_at"] is not None
+          and hosts.get_command(c_hf2["id"])["state"] == "delivered"
+          and any("no result yet" in m for m in alerts_about(c_hf2["id"])),
+          (alerted1, hosts.get_command(c_hf2["id"])))
+    alerted2 = hosts.check_overdue_commands(now_ts=overdue_ts)
+    check("check_overdue_commands does not re-alert",
+          c_hf2["id"] not in alerted2, alerted2)
+    code, rr = http_post(f"/a/{tf2}/api/host_result",
+                         {"v": 1, "id": c_hf2["id"], "outcome": "applied"})
+    check("late host_result after overdue alert is still accepted",
+          code == 200 and rr["outcome"] == "applied"
+          and hosts.get_command(c_hf2["id"])["state"] == "closed",
+          (code, rr, hosts.get_command(c_hf2["id"])))
+
+    # MCP round-trip for host_fetch and host_result (plus v0 & agent invite over MCP)
+    c_mcp = hosts.queue_command(HF, "status.get", {})
+    async with Client(f"{BASE}/a/{tf}/mcp") as c:
+        r_v0_mcp = mcp_data(await c.call_tool("host_fetch", {"v": 0, "wait_seconds": 0}))
+        check("MCP v0 host_fetch gets flat unsupported_version",
+              isinstance(r_v0_mcp.get("error"), str)
+              and "unsupported_version" in r_v0_mcp["error"], r_v0_mcp)
+        r_fetch_mcp = mcp_data(await c.call_tool("host_fetch", {"v": 1, "wait_seconds": 0}))
+        check("MCP host_fetch delivers queued command",
+              r_fetch_mcp.get("v") == 1
+              and [x["id"] for x in r_fetch_mcp.get("commands", [])] == [c_mcp["id"]],
+              r_fetch_mcp)
+        r_res_mcp = mcp_data(await c.call_tool("host_result", {
+            "v": 1, "id": c_mcp["id"], "outcome": "applied",
+        }))
+        check("MCP host_result records outcome",
+              r_res_mcp == {"v": 1, "ok": True, "id": c_mcp["id"], "outcome": "applied"},
+              r_res_mcp)
+
+    async with Client(f"{BASE}/a/{t_agent}/mcp") as c:
+        r_ag_mcp = mcp_data(await c.call_tool("host_fetch", {"v": 1, "wait_seconds": 0}))
+        check("MCP host_fetch with agent invite refused as unauthorized",
+              isinstance(r_ag_mcp.get("error"), dict)
+              and r_ag_mcp["error"]["code"] == "unauthorized", r_ag_mcp)
+
+    # Revoked host invite gets 401 on host_fetch and host_result
+    hosts.unmark_host_invite(HF2)
+    core.revoke_invite(HF2)
+    code, rr = http_post(f"/a/{tf2}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    check("revoked host invite gets 401 on host_fetch",
+          code == 401 and rr["error"]["code"] == "unauthorized", (code, rr))
+    code, rr = http_post(f"/a/{tf2}/api/host_result",
+                         {"v": 1, "id": c_hf2["id"], "outcome": "applied"})
+    check("revoked host invite gets 401 on host_result",
+          code == 401 and rr["error"]["code"] == "unauthorized", (code, rr))
+
+    # Audit trail check for deliver, result, and overdue
+    aud = hosts.list_audit(500)
+    aud_actions = {(e["action"], e["actor_class"]) for e in aud}
+    check("audit log records command_delivered, command_result, and command_result_overdue",
+          ("command_delivered", "host") in aud_actions
+          and ("command_result", "host") in aud_actions
+          and ("command_result_overdue", "hub") in aud_actions,
+          aud_actions)
+
+    # Cleanup throwaway hosts and agent invite
+    core.revoke_invite(AGENT_CALLER)
+    for h in (H1, H2, H3, HF, HF2, HF_UNREG):
         hosts.forget_host(h)
 
     print(f"\n{'ALL PASSED' if not failures else f'{failures} FAILED'}")
