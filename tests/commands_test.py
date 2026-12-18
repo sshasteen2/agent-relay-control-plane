@@ -419,6 +419,13 @@ async def main():
           r.returncode == 0 and f"Cancelled {cli_cmd_id}" in r.stdout, (r.returncode, r.stdout))
     r = cli("cancel", cli_cmd_id)
     check("CLI cancel fails on already-cancelled command", r.returncode != 0, (r.returncode, r.stderr))
+    r = cli("host-ceiling", H1, "2")
+    r = cli("command", H1, "agent.wake", "--agent", "scribe")
+    low_id = r.stdout.split()[1]
+    r = cli("host-ceiling", H1, "1")
+    check("CLI host-ceiling lowering prints each closed command (id, action, agent)",
+          r.returncode == 0 and f"{low_id}  agent.wake  scribe" in r.stdout,
+          (r.returncode, r.stdout, r.stderr))
 
     # --- 12. No per-connection write on _con() / expire_commands() when nothing is due,
     #         and named-column INSERT safety (dummy column on host_commands)

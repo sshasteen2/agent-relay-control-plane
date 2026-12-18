@@ -4,7 +4,8 @@ Speaks protocol v1 (docs/host-agent-protocol.md) and still accepts v0, so host
 agents can upgrade one at a time (spec section 8). Each reply mirrors the
 request's `v`: a v0 caller gets v0 fields and flat string errors, a v1 caller
 gets v1 fields and structured errors. Everything is kept in this module,
-separate from the relay core, so it can change without touching the core. The hub records what host agents report, alerts the human, and queues
+separate from the relay core, so it can change without touching the core. The
+hub records what host agents report, alerts the human, and queues
 human-issued commands for hosts to fetch.
 
 A host agent connects with its own host invite (relay invite <host-name> --host),

@@ -258,8 +258,11 @@ def main() -> None:
         print(f"Set {res['host']} tier ceiling to {res['tier_ceiling']} "
               f"({hosts.TIERS[res['tier_ceiling']]}).")
         if res["rejected_commands"]:
-            print(f"Rejected {len(res['rejected_commands'])} queued command(s) above "
-                  f"the new ceiling: {', '.join(res['rejected_commands'])}")
+            print(f"Closed {len(res['rejected_commands'])} queued command(s) above "
+                  "the new ceiling:")
+            for cid in res["rejected_commands"]:
+                c = hosts.get_command(cid) or {"action": "?", "agent": None}
+                print(f"  {cid}  {c['action']}  {c['agent'] or '-'}")
     elif a.cmd == "command":
         cmd_args = {}
         if a.agent is not None:
