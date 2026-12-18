@@ -1,8 +1,8 @@
 # Hub ↔ host agent protocol (draft of protocol v1)
 
-**Status:** approved in #6 as the v1 target; cutover plan in #13. The
-hub speaks v1 and still accepts v0 (#14). The host agent
-speaks v1 (#15).
+**Status:** approved in #6 as the v1 target; cutover plan in #13;
+commands contract in #21. The hub speaks v1 and still accepts v0 (#14).
+The host agent speaks v1 (#15).
 
 This is the contract between the hub and the host agent. It is
 language-agnostic on purpose: the hub is Python, the host agent is Go,
@@ -43,19 +43,19 @@ and the spec is what lets either side change without breaking the other.
 
 ## 3. Host lifecycle
 
-| Step | Direction | Call (proposed) |
+| Step | Direction | Call |
 |---|---|---|
 | Register | host → hub | `host_register` |
 | Heartbeat + status | host → hub | `host_heartbeat` |
-| Fetch commands | host → hub | `host_fetch` (long poll, v1) |
-| Ack command result | host → hub | `host_result` (v1) |
-| Escalate a blocked agent's card | host → hub | `host_escalate` (v1) |
+| Fetch commands | host → hub | `host_fetch` (long poll, v1 only) |
+| Ack command result | host → hub | `host_result` (v1 only) |
+| Escalate a blocked agent's card | host → hub | `host_escalate` (v1 only) |
 | Status view | any reader → hub | `list_hosts` |
 
 v0 carries escalation state in the heartbeat (`state: "blocked"`, which
 the hub alerts on). `host_escalate` (v1) delivers the full card of §6 —
 structured options and an escalation id — immediately instead of at the
-next heartbeat; the hub dedupes on the escalation id.
+next heartbeat; the hub dedupes on `(host, escalation_id)`.
 
 Calls are ordinary relay tools: reachable as MCP tools at
 `/a/<secret>/mcp` and as REST calls at `/a/<secret>/api/<call>` — the
@@ -75,12 +75,20 @@ transport.
 // reply (the hub sets the cadence)
 { "v": 1, "registered": "desktop", "tier_ceiling": 3,
   "heartbeat_every_seconds": 30, "stale_after_seconds": 90,
-  "versions": [0, 1] }
+  "fetch_max_seconds": 240, "versions": [0, 1] }
 ```
 
 `versions` lists every protocol version the hub speaks, so a host agent
 can tell what it may fall back to. During the v0 → v1 cutover that is
 `[0, 1]`; it becomes `[1]` once the hub drops v0.
+
+`fetch_max_seconds` is the hub's `host_fetch` long-poll cap
+(`RELAY_FETCH_MAX_SECONDS`, default 240), so the host agent can set its
+HTTP timeout above it. It ships in the same hub release as `host_fetch`,
+so a `host_register` reply without `fetch_max_seconds` means the hub has
+no `host_fetch` at all: do not fetch, keep heartbeating, and check again
+on the next register. A 404 on `host_fetch` means the same — back off,
+keep heartbeating, and never exit.
 
 `drivers` and `actions` may list at most 50 entries each, and the hub
 cuts any entry longer than 80 characters to 80.
@@ -97,28 +105,84 @@ and `{}` clears it; labels whose keys are all unknown leave it alone,
 so only `{}` clears. (This differs from `drivers` and `actions`, which
 say what the host can do right now; labels say where it runs.)
 
-Registration is idempotent:
+Registration is idempotent while the invite identity is unchanged:
 the invite identity maps to a stable `host_id`, so reconnects and full
 reboots resume the same identity and the same queued commands — nothing
-comes back as a new host. How long the hub keeps undelivered commands
-(a TTL is fine) is hub policy; the requirement is only that commands are
-never lost silently.
+comes back as a new host. Commands are bound to the host invite's
+`token_hash` when queued, and `host_fetch` delivers a command only if
+the invite's hash still matches. Revoking the invite, forgetting the
+host, or re-inviting (with or without `--host`) closes queued commands
+as `rejected` (with reason), closes open escalations, and resets
+`tier_ceiling` to 1; any command already delivered without a result
+closes as `failed` on revoke and alerts the human.
 
 A `name` that doesn't match the invite identity is refused with
 `unauthorized` and audited — the hub knows the host by its invite.
-`tier_ceiling` caps the command tiers (1–3) the hub will deliver to
-this host; tier 4 (`agent.answer`) is gated by the issuer — only human
-identities issue it — not by the ceiling. The ceiling is the human's
-authorization choice (default 1, view), never derived from the
-`actions` the host advertises: actions say what a host *can* do, the
-ceiling what the hub *will* deliver, and the hub declines early on
-either.
+`tier_ceiling` (1–3, default 1, view) caps the command tiers the hub
+will deliver to this host; tier 4 (`agent.answer`) is gated by the
+issuer — only human identities issue it — not by the ceiling, though it
+still requires the host to advertise `agent.answer`. The ceiling is the
+human's authorization choice, set via `relay host-ceiling` (audited) and
+never derived from the `actions` the host advertises: actions say what a
+host *can* do, the ceiling what the hub *will* deliver, and the hub
+checks both at queue time and again at fetch. Lowering the ceiling
+closes queued commands above the new ceiling as `rejected`
+(`ceiling_lowered`), alerts the human, and prints each closed command
+(id, action, agent).
 
 `host_heartbeat` doubles as the heartbeat; a host that stops reporting
 goes stale on the hub's side (drop-off alerts), and its queued commands
-stay queued until it returns. `host_fetch` long-polls with a cap set by
-hub configuration (recommended maximum 240s); on timeout it returns an
-empty list and the host agent simply loops.
+stay queued until it returns.
+
+**`host_fetch`** (v1 only, long poll):
+
+```json
+// request (wait_seconds optional; capped by RELAY_FETCH_MAX_SECONDS, default 240)
+{ "v": 1, "wait_seconds": 60 }
+// reply (§5 command envelopes in issue order)
+{ "v": 1, "commands": [
+  { "v": 1, "id": "cmd_01HXYZ...", "action": "agent.wake",
+    "args": { "agent": "scribe" }, "tier": 2, "issued_by": "human",
+    "ts": "2026-12-14T18:41:00Z", "expires_at": "2026-12-14T19:41:00Z" } ] }
+// on timeout
+{ "v": 1, "commands": [] }
+```
+
+On timeout `host_fetch` returns an empty list and the host agent simply
+loops.
+
+**`host_result`** (v1 only):
+
+```json
+// request (reason for rejected, detail for failed; both optional)
+{ "v": 1, "id": "cmd_01HXYZ...", "outcome": "failed",
+  "reason": "", "detail": "herdr: pane gone" }
+// reply
+{ "v": 1, "ok": true, "id": "cmd_01HXYZ...", "outcome": "failed" }
+```
+
+`outcome` must be one of the closed set in §7. For an `agent.answer`
+whose dialog is gone, the host reports `outcome: "failed"` with
+`detail: "stale_escalation"`. An unknown id, another host's id, a
+command that has not been delivered, or an outcome outside the set is
+refused with `bad_request`.
+
+**`host_escalate`** (v1 only) — sends the §6 card plus `v`:
+
+```json
+// request
+{ "v": 1, "escalation_id": "esc_01HXYZ...", "agent": "reviewer",
+  "kind": "question", "text": "Run the integration test suite (4 min)?",
+  "options": [
+    { "id": "yes", "label": "Yes, run it", "risk": "normal" },
+    { "id": "no",  "label": "No, skip",    "risk": "normal" } ],
+  "ts": "2026-12-14T18:42:00Z" }
+// reply
+{ "v": 1, "ok": true, "escalation_id": "esc_01HXYZ...", "duplicate": false }
+```
+
+The hub dedupes on `(host, escalation_id)`; a repeat returns
+`duplicate: true` without opening a second card or alert.
 
 A host agent may discover agents however its machine allows — a local
 multiplexer like herdr, or the harnesses' own session stores. Store
@@ -153,7 +217,10 @@ two halves of the project.
 - `state` is one of `working`, `standby`, `blocked`, `idle`, `done`,
   `dropped`, `unknown`. `blocked` means waiting on a human decision
   (see §6); `done` means the agent exited cleanly; `dropped` means its
-  process is gone while the host is still up.
+  process is gone while the host is still up. While an open escalation
+  exists for a `(host, agent)` pair, the hub suppresses the heartbeat's
+  "newly blocked" alert; normal alerts resume when the escalation
+  closes.
 - Optional fields when known: `detail` (free text, e.g. a pane id) and
   `accepts_mid_turn_input` (bool), per `docs/harness-capabilities.md`.
 - Hosts don't report `since`; the hub computes it per state transition
@@ -168,7 +235,8 @@ two halves of the project.
 ## 5. Commands
 
 The hub queues commands per host; the host agent fetches, executes and
-acks. Envelope:
+acks. Issuing and answering are human-only through the relay CLI (no
+agent issuing at any tier, and no REST or MCP issuing tools). Envelope:
 
 ```json
 {
@@ -176,20 +244,21 @@ acks. Envelope:
   "id": "cmd_01HXYZ...",
   "action": "agent.wake",
   "args": { "agent": "scribe" },
+  "tier": 2,
   "issued_by": "human",
-  "ts": "2026-12-14T18:41:00Z"
+  "ts": "2026-12-14T18:41:00Z",
+  "expires_at": "2026-12-14T19:41:00Z"
 }
 ```
 
-**Authority tiers** (advisory labels in v0; enforced by hub access
-control later):
+**Authority tiers:**
 
 | Tier | Actions | Notes |
 |---|---|---|
-| 1 — view | `status.get` | safe everywhere |
+| 1 — view | `status.get` | safe everywhere; host sends an immediate heartbeat and acks `applied` (results stay payload-free) |
 | 2 — interact | `agent.wake`, `agent.prompt`, `agent.interrupt` | prompt is state-gated; outcome can be "unknown"; interrupt ends the current turn only |
 | 3 — lifecycle | `agent.start`, `agent.stop` | changes what runs on a machine; `stop` ends the process |
-| 4 — human only | `agent.answer` | see §6; never executed autonomously |
+| 4 — human only | `agent.answer` | see §6; never executed autonomously; not limited by `tier_ceiling` |
 
 **Action arguments** — anything not listed here is rejected:
 
@@ -205,16 +274,19 @@ control later):
 
 Unknown actions get a structured rejection, never a guess. The host
 agent reports its supported actions at `register` so the hub can decline
-early.
+early (`unsupported_action` at queue time, or `unsupported` at fetch if
+the host re-registered without the action).
 
 Commands targeting the same agent execute in issue order; different
-agents on one host may run in parallel. `agent.prompt` carries text
-only — large payloads belong in files the agent can read, referenced
-by path, not inlined into the command.
+agents on one host may run in parallel. A host may have at most 100
+queued commands. `agent.prompt` carries text only, capped at 8 KB —
+large payloads belong in files the agent can read, referenced by path,
+not inlined into the command.
 
 ## 6. Escalation and answers
 
-When an actuator reports `blocked`, the host agent escalates:
+When an actuator reports `blocked`, the host agent escalates via
+`host_escalate`:
 
 ```json
 {
@@ -232,37 +304,73 @@ When an actuator reports `blocked`, the host agent escalates:
 
 - `risk: "standing-permission"` flags any option that grants lasting
   authority ("always allow"). Clients must confirm those separately.
+  Any unknown `risk` value is treated as `"standing-permission"`, so a
+  mistake fails safe.
+- **Card limits.** Anything over a limit is refused with `bad_request`,
+  never cut. Lengths are counted in Unicode characters (Python `len()`,
+  Go `utf8.RuneCountInString`):
+  - `text`: at most 2,000 characters
+  - `options`: 1 to 8 entries
+  - option `id`: at most 64 characters, `[a-z0-9_-]`, unique within
+    the card
+  - option `label`: at most 80 characters
+  - `escalation_id`: at most 128 characters
+  - free-text answer (`relay answer --text`): at most 2,000 characters
+- While an open escalation exists for a `(host, agent)` pair, the hub
+  suppresses the heartbeat's "newly blocked" alert; normal alerts resume
+  once the escalation closes.
 - The `answer` command (`agent.answer` with `escalation_id` + `option`
   or free text) is tier 4: issued by a human client, delivered through
-  the state-gated actuator, audited with the responder's identity.
-- Escalations leave the hub's alert surface after a TTL, but an
-  `agent.answer` for that escalation stays valid while the underlying
-  dialog persists: the actuator re-checks state at delivery and fails
-  with `stale_escalation` only once the agent is no longer blocked.
-  The host agent never declines on a timer — only a human closes a
-  question.
+  the state-gated actuator, audited with the responder's identity. One
+  answer may be in flight per escalation; another is allowed only after
+  the first fails or expires.
+- Escalations leave the hub's alert surface after a TTL, but answers
+  outlive that TTL: the hub never refuses an answer because the card is
+  old. Only the host decides staleness — the actuator re-checks state at
+  delivery and reports `outcome: "failed"` with
+  `detail: "stale_escalation"` once the agent is no longer blocked. The
+  host agent never declines on a timer — only a human closes a question.
 
 ## 7. Outcomes, idempotency, retries
 
-- Command ids are unique and the host agent dedupes on them.
-- `result` carries one of: `applied`, `rejected` (with reason),
-  `expired`, `unsupported`, `failed` (with detail), or — for
+- **Delivery is at most once.** `host_fetch` claims commands as
+  `delivered` inside the same transaction that hands them out, and the
+  hub never redelivers them. If no `host_result` arrives within
+  `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600), the hub alerts the
+  human once; the command stays `delivered` so a late `host_result` is
+  still accepted. Command ids are unique (the host agent may dedupe in
+  memory within a run, without needing persistent dedupe across
+  restarts).
+- `outcome` is a closed set: `applied`, `rejected` (with `reason`),
+  `expired`, `unsupported`, `failed` (with `detail`), or — for
   `agent.prompt` — `submitted-unknown`: the actuator submitted but the
   turn's fate is unproven. `submitted-unknown` is never retried
   automatically; a human decides whether to resend.
-- Commands carry an optional `expires_at` (UTC); the hub applies its
-  own default TTL as well. Expired commands are never delivered late:
-  the hub records outcome `expired`, reports it to the issuer, and
-  drops the command from the queue.
-- Acks are idempotent: re-sending a result for the same command id
-  changes nothing.
+- **Hub-recorded outcomes.** When a command cannot be delivered, the hub
+  closes it directly and alerts the human:
+  - `expired`: `expires_at` or TTL passed (at fetch or by the watchdog).
+  - `rejected` (with reason): `tier_ceiling` lowered (`ceiling_lowered`),
+    invite revoked or replaced (re-invited), host forgotten, or command
+    cancelled.
+  - `unsupported`: the host no longer advertises the action at fetch.
+  - `failed`: a command already `delivered` without a result when the
+    host's invite is revoked (the action may have run).
+- **Expiry.** Undelivered commands live for `RELAY_COMMAND_TTL_SECONDS`
+  (default 3600). The issuer may pass a shorter `--expires`, never a
+  longer one, so `expires_at = min(requested, issued + TTL)`. Expired
+  commands are never delivered late: enforced at fetch and by the hub's
+  watchdog, which closes them as `expired` and alerts the issuer.
+- **Idempotent acks.** `host_result` is idempotent: re-sending a result
+  for the same command id changes nothing and echoes the stored outcome.
 
 ## 8. Versioning and errors
 
 - `v` is a major version. Within v1, changes are additive: senders may
   add new optional fields and new actions, and receivers must ignore
   fields they don't recognize. A breaking change bumps `v` and both
-  sides keep speaking the old version until upgraded.
+  sides keep speaking the old version until upgraded. `host_fetch`,
+  `host_result`, `host_escalate`, and `fetch_max_seconds` are additive
+  within v1, so `versions` stays `[0, 1]`.
 - Errors on the `host_*` calls (and auth failures on them) are
   structured: `{"error": {"code": "...", "message": "..."}}`. Existing
   agent tool error shapes are unchanged in v1 — widening structured
@@ -270,12 +378,16 @@ When an actuator reports `blocked`, the host agent escalates:
   `unauthorized`, `unknown_host`, `unsupported_action`, `bad_request`,
   `unsupported_version`, `stale_escalation`, `rate_limited`. The hub
   may throttle any identity; limits themselves are hub policy, but the
-  code is reserved now.
+  code is reserved now. (On `host_result`, a stale escalation is
+  reported as `outcome: "failed"` with `detail: "stale_escalation"`.)
 - A request whose `v` the hub doesn't speak is refused with
   `unsupported_version`, and the error also carries the hub's
   `versions`, so a newer host agent learns what to fall back to
   without a second call:
   `{"error": {"code": "unsupported_version", "message": "...", "versions": [0, 1]}}`.
+  A v0 call (`"v": 0` or no `v`) to `host_fetch`, `host_result`, or
+  `host_escalate` is refused with `unsupported_version` in v0's flat
+  error shape (`{"error": "..."}`), matching existing v0 error handling.
 - `unauthorized` is sent with HTTP 401 for a missing, unknown or
   revoked invite, and 403 for an invite that is valid but not allowed
   this call (an agent invite on a host call, or a `name` that isn't
@@ -283,7 +395,8 @@ When an actuator reports `blocked`, the host agent escalates:
 
 ## 9. Audit
 
-The hub logs one record per command: command id, actor (`issued_by` +
-identity class), action, target agent/host, tier, outcome, timestamps
-(issued / delivered / completed). Escalations and answers log the same
-way, with the answering human's identity. The audit log is append-only.
+The hub logs commands, results, escalations, answers, and
+`tier_ceiling` changes in its append-only `audit_log`: command or
+escalation id, actor (`issued_by` or responder + `actor_class`), action,
+target agent/host, `tier`, outcome, and timestamps (issued / delivered /
+completed).
