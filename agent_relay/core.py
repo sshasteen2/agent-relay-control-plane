@@ -415,15 +415,18 @@ def allow(a: str, b: str = "", one_way: bool = False, broadcast: bool = False,
 
 
 def deny(a: str, b: str = "", one_way: bool = False, broadcast: bool = False,
-         actor: str = "") -> dict:
-    """Requires 'matrix.manage': remove grants. Strict mode denies by default,
-    so removing a grant is all it takes."""
-    target = f"{a}->all" if broadcast else f"{a}->{b}"
+         thread: str = "", actor: str = "") -> dict:
+    """Requires 'matrix.manage': remove grants. Defaults to general-thread grants
+    (thread=''), leaving thread-scoped grants alone unless thread is given."""
+    target = f"{a}->all" if broadcast else (
+        f"{a}->{b}" + (f" (thread {thread})" if thread else ""))
     refused = None
     with _db() as con:
         refused = _check_manage(con, actor, "deny", target)
         if not refused:
             _check_broadcast_args(b, one_way, broadcast)
+            if broadcast and thread:
+                raise RelayError("--broadcast doesn't take --thread.")
             if broadcast:
                 _check_name(con, a)
                 gone = con.execute("DELETE FROM identity_capabilities WHERE identity=? AND "
@@ -432,11 +435,13 @@ def deny(a: str, b: str = "", one_way: bool = False, broadcast: bool = False,
                 return {"removed": [f"{a}->all"] if gone else []}
             done = []
             for x, y in _directions(con, a, b, one_way):
-                gone = con.execute("DELETE FROM message_grants WHERE sender=? AND recipient=?",
-                                   (x, y)).rowcount
-                _core_audit(con, actor, "deny", f"{x}->{y}", detail="" if gone else "had no grant")
+                gone = con.execute(
+                    "DELETE FROM message_grants WHERE sender=? AND recipient=? AND thread=?",
+                    (x, y, thread)).rowcount
+                label = f"{x}->{y}" + (f" (thread {thread})" if thread else "")
+                _core_audit(con, actor, "deny", label, detail="" if gone else "had no grant")
                 if gone:
-                    done.append(f"{x}->{y}")
+                    done.append(label)
     if refused:
         raise RelayError(refused)
     return {"removed": done}

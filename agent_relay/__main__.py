@@ -19,7 +19,7 @@
   python -m agent_relay strict [on|off]               show or set strict mode (the messaging matrix)
   python -m agent_relay allow <a> <b> [--one-way]     let a and b message each other (or only a -> b)
   python -m agent_relay allow <a> --broadcast         let a message 'all'
-  python -m agent_relay deny <a> <b> [--one-way]      remove those grants (also: deny <a> --broadcast)
+  python -m agent_relay deny <a> <b> [--one-way] [--thread T]  remove grants (default: general; also: --broadcast)
   python -m agent_relay grants                        the matrix: grants and who may broadcast
   python -m agent_relay forget-host <host>            remove a host and revoke its host invite
 """
@@ -115,6 +115,9 @@ def main() -> None:
         s.add_argument("b", nargs="?", default="")
         s.add_argument("--one-way", action="store_true", help="only a -> b")
         s.add_argument("--broadcast", action="store_true", help="a -> all")
+        if verb == "deny":
+            s.add_argument("--thread", default="",
+                           help="remove only grants scoped to this thread (default: general)")
     sub.add_parser("grants")
     a = p.parse_args()
 
@@ -227,14 +230,22 @@ def main() -> None:
             print(f"Strict mode: {state}" + (" (serve --public will turn it on)"
                                              if state == "unset" else ""))
     elif a.cmd in ("allow", "deny"):
-        fn = core.allow if a.cmd == "allow" else core.deny
         try:
-            r = fn(a.a, a.b, one_way=a.one_way, broadcast=a.broadcast, actor=core.HUMAN)
+            if a.cmd == "allow":
+                r = core.allow(a.a, a.b, one_way=a.one_way, broadcast=a.broadcast,
+                               actor=core.HUMAN)
+            else:
+                r = core.deny(a.a, a.b, one_way=a.one_way, broadcast=a.broadcast,
+                              thread=a.thread, actor=core.HUMAN)
         except core.RelayError as e:
             sys.exit(str(e))
-        done = r.get("allowed", r.get("removed"))
-        print((("Allowed: " if a.cmd == "allow" else "Removed: ") + ", ".join(done))
-              if done else "Nothing to remove.")
+        if a.cmd == "allow":
+            print("Allowed: " + ", ".join(r["allowed"]))
+        elif r["removed"]:
+            for item in r["removed"]:
+                print(f"Removed: {item}")
+        else:
+            print("Nothing to remove.")
         if core.strict_mode() != "on":
             print("Note: strict mode isn't on, so grants aren't enforced yet (relay strict on).")
     elif a.cmd == "grants":

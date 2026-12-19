@@ -193,13 +193,35 @@ async def main():
     check("the human is always reachable", send(C, H) == "sent")
     check("the human can message anyone and broadcast", send(H, C) == "sent" and
           send(H, "all") == "sent")
+    core.allow(C, B, one_way=True, actor=H)
     with core._db() as con:
         con.execute("INSERT INTO message_grants VALUES (?,?,?,?,?)",
                     (C, B, f"side-{RUN}", core.now(), "human"))
-        con.execute("DELETE FROM message_grants WHERE sender=? AND recipient=? AND thread=''",
-                    (C, B))
+    r_deny = core.deny(C, B, one_way=True, actor=H)
+    check("deny defaults to the general thread and leaves thread-scoped grants alone",
+          r_deny["removed"] == [f"{C}->{B}"]
+          and (C, B, "") not in grants() and (C, B, f"side-{RUN}") in grants(),
+          (r_deny, grants()))
     check("a thread-scoped grant (reserved column) allows only that thread",
           send(C, B, thread=f"side-{RUN}") == "sent" and f"relay allow {C} {B}" in send(C, B))
+    cli = subprocess.run([sys.executable, "-m", "agent_relay", "deny", C, B, "--one-way",
+                          "--thread", f"side-{RUN}"], env=os.environ, capture_output=True, text=True)
+    check("CLI: deny --thread removes the scoped grant and prints it",
+          cli.returncode == 0 and f"Removed: {C}->{B} (thread side-{RUN})" in cli.stdout
+          and (C, B, f"side-{RUN}") not in grants()
+          and f"relay allow {C} {B}" in send(C, B, thread=f"side-{RUN}"),
+          (cli.returncode, cli.stdout, cli.stderr))
+    core.allow(A, C, actor=H)
+    cli = subprocess.run([sys.executable, "-m", "agent_relay", "deny", A, C],
+                         env=os.environ, capture_output=True, text=True)
+    removed_lines = [line for line in cli.stdout.splitlines() if line.startswith("Removed: ")]
+    check("CLI: deny reports one line per row removed",
+          cli.returncode == 0 and len(removed_lines) == 2, (cli.returncode, cli.stdout))
+    try:
+        core.deny(A, broadcast=True, thread=f"side-{RUN}", actor=H)
+        check("deny --broadcast with --thread refused", False)
+    except core.RelayError:
+        check("deny --broadcast with --thread refused", True)
 
     owner = f"mx-owner-{RUN}"
     with core._db() as con:
