@@ -77,7 +77,7 @@ def _rows(cur) -> list[dict]:
 
 def _read(path: Path | str | None) -> str:
     if path and Path(path).is_file():
-        return Path(path).read_text(encoding="utf-8")
+        return Path(path).read_text(encoding="utf-8-sig")
     return ""
 
 
