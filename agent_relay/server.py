@@ -258,6 +258,21 @@ def host_result(ctx: Context, id: str = "", outcome: str = "",
 
 
 @mcp.tool()
+def host_escalate(ctx: Context, escalation_id: str = "", agent: str = "",
+                  kind: str = "", text: str = "",
+                  options: list[dict] | None = None,
+                  ts: str | None = None,
+                  v: int = 0, host: str = "") -> dict:
+    """For host agents (v1 only): escalate a blocked agent's card to the human.
+    Idempotent on (host, escalation_id)."""
+    return _host_call(
+        "host_escalate", ctx, host, v,
+        lambda h: hosts.host_escalate(
+            h, escalation_id=escalation_id, agent=agent, kind=kind,
+            text=text, options=options, ts=ts, v=v))
+
+
+@mcp.tool()
 def list_hosts() -> list[dict]:
     """Every connected machine, whether it's up, and the agents running on it."""
     return hosts.list_hosts()
@@ -278,7 +293,7 @@ REST_TOOLS = {name: getattr(core, name) for name in (
     "release", "list_claims", "log_event", "get_digest", "export_transcript")}
 REST_TOOLS.update({name: getattr(hosts, name) for name in (
     "host_register", "host_heartbeat", "host_fetch", "host_result",
-    "list_hosts", "list_status")})
+    "host_escalate", "list_hosts", "list_status")})
 
 
 @mcp.custom_route("/api", methods=["GET"])
@@ -313,12 +328,12 @@ async def api_call(request: Request):
             # can add optional fields (spec section 8). Agent calls stay strict, so
             # a misspelled argument fails loudly instead of being dropped.
             args = {k: val for k, val in args.items() if k in params}
-        if "agent" in params:
-            args["agent"] = _resolve(request.headers.get(IDENTITY_HEADER),
-                                     args.get("agent", ""))
         if "host" in params:
             args["host"] = _host_only(request.headers.get(IDENTITY_HEADER),
                                       args.get("host", ""))
+        elif "agent" in params:
+            args["agent"] = _resolve(request.headers.get(IDENTITY_HEADER),
+                                     args.get("agent", ""))
         result = fn(**args)
         if inspect.isawaitable(result):
             result = await result
