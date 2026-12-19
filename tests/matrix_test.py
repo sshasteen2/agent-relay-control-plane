@@ -355,6 +355,12 @@ async def main():
         check("MCP self-declared 'human' is refused and audited",
               "reserved" in r.get("error", "") and len(imp_rows()) == before_imp + 3,
               (r, len(imp_rows())))
+    tc = core.create_invite(C)
+    code, r = http(f"/a/{tc}/api/send_message", {"agent": H, "to": A, "body": "x"})
+    named = [e for e in core.list_core_audit(1000) if e["action"] == "message_refused"
+             and e["actor"] == C and e["detail"] == "impersonating the human"]
+    check("an invited agent naming itself 'human' is refused and audited as itself",
+          code == 400 and len(named) == 1, (code, r, named))
 
     # An older relay (no matrix) still runs on this database, and fails open.
     con = sqlite3.connect(core.DB_PATH)

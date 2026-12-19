@@ -42,6 +42,8 @@ def _resolve(verified: str | None, agent: str) -> str:
     """The caller's name: the verified one if they used an invite, else what they say."""
     if verified:
         if agent and agent != verified:
+            if agent == core.HUMAN:  # an invited caller claiming to be the human
+                core.audit_impersonation(verified, verified=True)
             raise core.RelayError(
                 f"You are connected as '{verified}' (from your invite), not '{agent}'. "
                 "Leave out the agent argument or use your own name.")

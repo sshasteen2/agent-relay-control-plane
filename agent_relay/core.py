@@ -460,11 +460,12 @@ def list_grants() -> dict:
         }
 
 
-def audit_impersonation(actor: str, target: str = "") -> None:
-    """Record a transport-level attempt to speak as the human."""
+def audit_impersonation(actor: str, target: str = "", verified: bool = False) -> None:
+    """Record a transport-level attempt to speak as the human. actor is who
+    tried: the invite's name when the caller has one, else the name claimed."""
     with _db() as con:
         _core_audit(con, actor, "message_refused", target, "refused",
-                    "impersonating the human", verified=False)
+                    "impersonating the human", verified=verified)
 
 
 def list_core_audit(limit: int = 50) -> list[dict]:
