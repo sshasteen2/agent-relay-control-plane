@@ -94,11 +94,13 @@ messaged each other directly, so nobody is cut off mid-conversation:
 - A message from agent A to agent B, alone or in a list, counts.
 - Broadcasts, messages to or from the human, and senders that aren't registered
   agents (such as the hub's alerts) don't count.
-- Each carried pair is allowed both ways, marked `carried_over` in
-  `relay grants`, and written to the audit.
-- The carried pairs are **printed when they're created**. In local mode, the
-  names in that history were self-declared, so look the list over and
-  `relay deny` any pair you don't want.
+- Each observed direction is carried over as a one-way grant, marked
+  `carried_over` in `relay grants`, and written to the audit. If B never
+  messaged A, the reverse isn't granted automatically; a hint is printed
+  (`relay allow b a` if you want it).
+- The carried directions are **printed when they're created**. In local mode,
+  the names in that history were self-declared, so look the list over and
+  `relay deny` any grant you don't want.
 
 The core records when that happened (`strict_first_on_at`) and never carries
 pairs over again. Turning strict mode off keeps every grant, and turning it back

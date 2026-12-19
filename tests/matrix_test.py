@@ -122,17 +122,19 @@ async def main():
           "unregistered senders, or pairs the human already allowed",
           pairs == [[A, C], [B, C]], pairs)
     g = grants()
-    check("carried-over pairs are granted both ways, marked carried_over",
-          all(g.get((x, y, "")) == "carried_over" for x, y in
-              ((A, C), (C, A), (B, C), (C, B))), g)
+    check("carried-over grants are one-way for observed directions only, marked carried_over",
+          g.get((A, C, "")) == "carried_over" and g.get((B, C, "")) == "carried_over"
+          and (C, A, "") not in g and (C, B, "") not in g, g)
     check("a grant made before strict mode stays the human's",
           g.get((A, B, "")) == "human" and g.get((B, A, "")) == "human", g)
-    check("carry-over is audited once per new direction", len(audit("carried_over")) == 4,
+    check("carry-over is audited once per new direction", len(audit("carried_over")) == 2,
           audit("carried_over"))
     lines = core.carried_lines(r["carried_over"])
-    check("carried pairs are shown for review, without the human's own grant",
-          any(f"{A} <-> {C}" in line for line in lines) and "relay deny" in lines[-1]
-          and not any(f"{A} <-> {B}" in line for line in lines), lines)
+    check("carried directions are shown for review with reverse hints, without the human's own grant",
+          any(f"{A} -> {C}" in line for line in lines)
+          and any(f"{C} never messaged {A}; relay allow {C} {A}" in line for line in lines)
+          and "relay deny" in lines[-1]
+          and not any(f"{A} -> {B}" in line for line in lines), lines)
     r = core.enable_strict_if_unset()
     check("--public again changes nothing", r == {"strict": "on", "changed": False,
                                                     "carried_over": []}, r)

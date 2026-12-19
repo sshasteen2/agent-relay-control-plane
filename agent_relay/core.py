@@ -273,25 +273,21 @@ def strict_mode() -> str:
 
 
 def _carry_over(con, actor: str, actor_class: str | None) -> list[list[str]]:
-    """Grant both ways every pair of registered agents that have messaged each
-    other directly. Broadcasts and the human don't count (#8)."""
+    """Grant one-way each observed direction between registered agents that have
+    messaged each other directly. Broadcasts and the human don't count (#8)."""
     agents = {r[0] for r in con.execute("SELECT name FROM agents")}
-    pairs = set()
+    directions = set()
     for sender, recipients in con.execute("SELECT DISTINCT sender, recipients FROM messages"):
         names = [r.strip() for r in (recipients or "").split(",") if r.strip()]
         if sender not in agents or "all" in names:
             continue
-        pairs.update(tuple(sorted((sender, r))) for r in names if r in agents and r != sender)
+        directions.update((sender, r) for r in names if r in agents and r != sender)
     carried = []
-    for a, b in sorted(pairs):
-        added = False
-        for x, y in ((a, b), (b, a)):
-            if con.execute("INSERT OR IGNORE INTO message_grants VALUES (?,?,'',?,?)",
-                           (x, y, now(), "carried_over")).rowcount:
-                _core_audit(con, actor, "carried_over", f"{x}->{y}", actor_class=actor_class)
-                added = True
-        if added:  # a pair the human had already allowed isn't reported as carried
-            carried.append([a, b])
+    for x, y in sorted(directions):
+        if con.execute("INSERT OR IGNORE INTO message_grants VALUES (?,?,'',?,?)",
+                       (x, y, now(), "carried_over")).rowcount:
+            _core_audit(con, actor, "carried_over", f"{x}->{y}", actor_class=actor_class)
+            carried.append([x, y])
     return carried
 
 
@@ -350,13 +346,18 @@ def set_strict(on: bool, actor: str = "") -> dict:
 
 
 def carried_lines(pairs: list[list[str]]) -> list[str]:
-    """How to show carried-over pairs when they're created, so the human can
-    review them: in local mode their names were self-declared."""
+    """How to show carried-over directions when they're created, so the human
+    can review them: in local mode their names were self-declared."""
     if not pairs:
         return []
-    return (["Carried over from earlier direct messages (allowed both ways):"]
-            + [f"  {a} <-> {b}" for a, b in pairs]
-            + ["Review these; remove any you don't want with: relay deny <a> <b>"])
+    seen = {(a, b) for a, b in pairs}
+    out = ["Carried over from earlier direct messages (observed directions only):"]
+    for a, b in pairs:
+        out.append(f"  {a} -> {b}")
+        if (b, a) not in seen:
+            out.append(f"    {b} never messaged {a}; relay allow {b} {a} if you want it")
+    out.append("Review these; remove any you don't want with: relay deny <a> <b> --one-way")
+    return out
 
 
 def _check_name(con, name: str) -> None:

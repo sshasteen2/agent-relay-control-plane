@@ -70,9 +70,10 @@ overrides the human's choice. Local relays stay as they were.
 (`--one-way` when meant). Broadcasts need their own grant. A message to several
 agents is refused as a whole if any one of them isn't allowed.
 
-**Existing pairs are carried over once.** The first time strict mode turns on,
-agents that have already messaged each other directly stay allowed both ways,
-marked and audited as `carried_over`, and printed for review. Broadcasts and the
+**Existing pairs are carried over once (observed directions only).** The first
+time strict mode turns on, each observed direct direction between registered
+agents stays allowed one-way, marked and audited as `carried_over`, and printed
+for review with a hint for any unobserved reverse direction. Broadcasts and the
 human don't count. It never happens again, so turning strict mode off for a
 while can't widen it.
 
