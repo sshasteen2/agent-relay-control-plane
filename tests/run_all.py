@@ -22,6 +22,7 @@ URL = f"http://127.0.0.1:{PORT}"
 
 # (mode, script). Local-mode scripts first, then public-mode ones.
 PLAN = [
+    ("local", "tests/brief_test.py"),  # uses its own temp files, not the relay's
     ("local", "tests/smoke_test.py"),
     ("local", "tests/hosts_test.py"),
     ("local", "tests/migration_test.py"),  # uses its own databases, not the relay's
