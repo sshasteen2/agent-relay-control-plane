@@ -41,9 +41,11 @@ How the core knows:
   request body is overwritten.
 - The CLI sets it when it speaks as the human (`relay say`, `relay nudge`).
 
-**Nobody speaks as the human but the CLI**, strict mode or not. MCP and REST
-refuse `human` and `all` as caller names, and the core refuses an unverified
-`human` sender.
+**`human` is an `owner`-class identity.** Today only the CLI holds an
+owner-class credential (it's local to `relay.db`, so physical access means
+operator), so in phase 1 only the CLI speaks as `human`, strict mode or not.
+MCP and REST refuse `human` and `all` as caller names, and the core refuses an
+unverified `human` sender.
 
 ## The rules
 
@@ -60,7 +62,12 @@ run, and it's written to the core audit.
 
 ## Grants
 
-Only the human's CLI changes the matrix. Agents have no tool for it.
+Changing the matrix (`allow`, `deny`, `set_strict`) requires the `matrix.manage`
+capability, seeded on the `owner` class. The core checks it on the resolved
+actor's class, so the rule holds regardless of transport. Today only the CLI
+holds an owner-class credential (it's local to `relay.db`, so physical access
+means operator) and there is no agent tool for it; phase 1 behavior stays the
+same, and future owner surfaces (REST, web UI) will consult the same capability.
 
 | Command | Does |
 |---|---|
@@ -106,10 +113,11 @@ reshaping tables (#8):
 - `identity_classes`: no row means class `agent`, except the `human` alias,
   which is the first `owner`. Owner-class identities are reachable by anyone and
   may message anyone.
-- `class_capabilities` and `identity_capabilities`: `owner` has `broadcast`, and
-  `relay allow a --broadcast` gives it to one identity. Phase 1 enforces only
-  `broadcast`. Claiming files, proposing brief changes, answering escalations and
-  managing the matrix are planned capabilities, not enforced yet.
+- `class_capabilities` and `identity_capabilities`: `owner` has `broadcast` and
+  `matrix.manage`, and `relay allow a --broadcast` gives `broadcast` to one
+  identity. Phase 1 enforces `broadcast` and `matrix.manage`. Claiming files,
+  proposing brief changes, and answering escalations are planned capabilities,
+  not enforced yet.
 
 ## The core audit
 
@@ -127,8 +135,9 @@ these rows alongside the hub's, marked `(matrix)`.
   agents and the alerts thread. The matrix controls who can *send* to whom. That
   fits the transparent, human-supervised model; a `read` capability is where
   scoping it would go.
-- Per-thread grants, viewer-class humans, A2A identities, and every capability
-  except `broadcast`.
+- Per-thread grants, non-CLI owner credentials (owner keys / web UI),
+  viewer-class humans, A2A identities, and capabilities other than `broadcast`
+  and `matrix.manage`.
 
 ## Rollback
 

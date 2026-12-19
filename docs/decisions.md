@@ -54,10 +54,13 @@ without breaking the other.
 
 ## 2026-12-16: The messaging matrix ([#8](https://github.com/sshasteen2/agent-relay-control-plane/issues/8))
 
-**Who may message whom is the human's call.** In strict mode, agents can only
-message the pairs the human allows (`relay allow`). Agents never grant; there is
-no agent tool for it. One check in `core.send_message` covers every transport,
-A2A included later.
+**Who may message whom is gated by capability.** Changing the matrix (`allow`,
+`deny`, `set_strict`) requires the `matrix.manage` capability, seeded on the
+`owner` class. Today only the CLI holds an owner-class credential (it's local to
+`relay.db`, so physical access means operator) and there is no agent tool for
+it, so phase 1 stays CLI-only in practice while the rule lives in the core for
+any future surface. One check in `core.send_message` covers every transport, A2A
+included later.
 
 **Strict mode is a setting, on with `--public`.** It's stored in the database
 (unset, on or off). `serve --public` turns it on when it's unset and never
@@ -73,14 +76,17 @@ marked and audited as `carried_over`, and printed for review. Broadcasts and the
 human don't count. It never happens again, so turning strict mode off for a
 while can't widen it.
 
-**Only verified identities send in strict mode, and only the CLI speaks as the
-human.** A name from an invite is verified; a self-declared one isn't. The server
-sets `verified` from the invite, and REST can't override it. MCP and REST refuse
-`human` and `all` as caller names in every mode.
+**Only verified identities send in strict mode, and today only the CLI holds an
+owner-class credential.** A name from an invite is verified; a self-declared one
+isn't. The CLI speaks as `human` because it's local to `relay.db` (physical
+access means operator). The server sets `verified` from the invite, and REST
+can't override it. MCP and REST refuse `human` and `all` as caller names in
+every mode.
 
 **Identity classes and capabilities are data.** No new code treats "the human" as
 a singleton: it's the first `owner`-class identity. Reachability is the pair
-matrix; capabilities are separate, and phase 1 enforces `broadcast` only.
+matrix; capabilities are separate, and phase 1 enforces `broadcast` and
+`matrix.manage`.
 
 **The core keeps its own audit** of grants, revocations, strict-mode changes,
 carry-overs and refusals, not every allowed message.
