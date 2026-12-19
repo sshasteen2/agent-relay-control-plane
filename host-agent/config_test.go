@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -65,5 +66,88 @@ func TestLoadConfigSecretFile(t *testing.T) {
 	}
 	if cfg.AgentVersion == "" {
 		t.Fatal("empty agent_version in config must re-default to the stamped version")
+	}
+}
+
+func TestLoadConfigFileEncodings(t *testing.T) {
+	home := t.TempDir()
+	secret := filepath.Join(home, "secret")
+	path := filepath.Join(home, "cfg.json")
+	cfgBytes, err := json.Marshal(map[string]string{"hub_url": "http://hub:8765", "secret_file": secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	withBOM := func(b []byte) []byte { return append(append([]byte{}, bom...), b...) }
+	utf16le := func(s string) []byte { // PowerShell 5.1's `>` redirection and Out-File default
+		b := []byte{0xFF, 0xFE}
+		for _, r := range s { // ASCII input only
+			b = append(b, byte(r), 0)
+		}
+		return b
+	}
+	write := func(p string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loadErr := func() error {
+		t.Helper()
+		_, err := LoadConfig(path)
+		return err
+	}
+
+	// What PowerShell 5.1's Set-Content -Encoding UTF8 leaves in both
+	// files: a BOM and CRLF. Both load clean.
+	write(secret, withBOM([]byte("tok-123\r\n")))
+	write(path, withBOM(cfgBytes))
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("a BOM in both files should load, got %v", err)
+	}
+	if cfg.Secret != "tok-123" {
+		t.Fatalf("secret = %q, want tok-123", cfg.Secret)
+	}
+
+	// UTF-16 is refused by name, per file, instead of as
+	// "invalid character 'ÿ'" or as a secret that never authenticates.
+	write(secret, utf16le("tok-123\r\n"))
+	if err := loadErr(); err == nil || !strings.Contains(err.Error(), "UTF-16") {
+		t.Fatalf("a UTF-16 secret file should be refused by name, got %v", err)
+	}
+	write(secret, []byte("tok-123\n"))
+	write(path, utf16le(string(cfgBytes)))
+	if err := loadErr(); err == nil || !strings.Contains(err.Error(), "UTF-16") {
+		t.Fatalf("a UTF-16 config should be refused by name, got %v", err)
+	}
+
+	// Any other unusable secret fails at load too, naming the character
+	// rather than the secret (UTF-16 bytes without their marker here).
+	write(path, withBOM(cfgBytes))
+	write(secret, []byte("t\x00o\x00k"))
+	if err := loadErr(); err == nil || !strings.Contains(err.Error(), "non-ASCII or control") {
+		t.Fatalf("a secret with control characters should fail at load, got %v", err)
+	}
+	if err := loadErr(); err != nil && strings.Contains(err.Error(), "tok") {
+		t.Fatalf("the error should not echo the secret: %v", err)
+	}
+
+	// The same rules hold for the other two sources.
+	write(secret, withBOM([]byte("tok-123\n")))
+	t.Setenv("RELAY_HOST_SECRET_FILE", secret)
+	cfg, err = LoadConfig(path)
+	if err != nil || cfg.Secret != "tok-123" {
+		t.Fatalf("RELAY_HOST_SECRET_FILE with a BOM: secret=%q err=%v", cfg.Secret, err)
+	}
+	t.Setenv("RELAY_HOST_SECRET_FILE", "")
+	t.Setenv("RELAY_HOST_SECRET", "\ufefftok-123") // e.g. $(cat secret) of a BOM'd file
+	cfg, err = LoadConfig(path)
+	if err != nil || cfg.Secret != "tok-123" {
+		t.Fatalf("env secret with a leading BOM: secret=%q err=%v", cfg.Secret, err)
+	}
+	t.Setenv("RELAY_HOST_SECRET", "tok\u00e9")
+	if err := loadErr(); err == nil || !strings.Contains(err.Error(), "non-ASCII or control") {
+		t.Fatalf("a non-ASCII env secret should fail at load, got %v", err)
 	}
 }
