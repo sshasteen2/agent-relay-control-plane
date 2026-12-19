@@ -566,6 +566,20 @@ def host_heartbeat(host: str, agents: list | None = None, v: int = 0) -> dict:
             if state == "blocked" and old_state != "blocked":
                 if not _has_open_escalation(con, host, name, current_hash):
                     _alert(con, f"Agent '{name}' on host '{host}' is blocked and may need you.")
+        for name in before:
+            if name not in seen:
+                for er in con.execute(
+                    "SELECT escalation_id FROM host_escalations "
+                    "WHERE host=? AND agent=? AND closed_at IS NULL",
+                    (host, name)).fetchall():
+                    con.execute(
+                        "UPDATE host_escalations SET closed_at=?, close_reason='agent_gone' "
+                        "WHERE host=? AND escalation_id=? AND closed_at IS NULL",
+                        (ts, host, er["escalation_id"]))
+                    audit(con, host, "escalation_closed", tier=1,
+                          target=f"{host}/{name}", result="closed",
+                          detail=f"escalation_id={er['escalation_id']} "
+                                 "reason=agent_gone")
         con.execute("DELETE FROM host_agents WHERE host=?", (host,))
         con.executemany("INSERT INTO host_agents VALUES (?,?,?,?,?,?)",
                         [(host, n, h, s, d, ts) for n, h, s, d, _ in clean])

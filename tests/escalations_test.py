@@ -415,6 +415,57 @@ async def main():
     check("after escalation closes, 'newly blocked' alert resumes",
           any("mcp-ag" in a and "is blocked" in a for a in reblock_alerts), reblock_alerts)
 
+    # Heartbeat omitting a previously listed agent closes its open escalation (reason=agent_gone)
+    esc_vanish = f"esc-vanish-{RUN}"
+    hosts.host_heartbeat(H1, v=1, agents=[
+        {"agent": "reviewer", "harness": "claude-code", "state": "blocked"},
+        {"agent": "vanish-ag", "harness": "claude-code", "state": "blocked"},
+    ])
+    hosts.host_escalate(H1, **sample_question(esc_vanish, agent="vanish-ag"))
+    hosts.host_heartbeat(H1, v=1, agents=[
+        {"agent": "reviewer", "harness": "claude-code", "state": "blocked"},
+    ])
+    with hosts._con() as con:
+        vanish_row = con.execute(
+            "SELECT closed_at, close_reason FROM host_escalations "
+            "WHERE host=? AND escalation_id=?", (H1, esc_vanish)).fetchone()
+    check("heartbeat omitting agent closes open escalation (reason=agent_gone)",
+          vanish_row is not None and vanish_row["closed_at"] is not None
+          and vanish_row["close_reason"] == "agent_gone",
+          dict(vanish_row) if vanish_row else None)
+    aud_vanish = hosts.list_audit(20)
+    check("vanished-agent escalation close is audited",
+          any(r["action"] == "escalation_closed" and r["target"] == f"{H1}/vanish-ag"
+              and esc_vanish in r["detail"] and "reason=agent_gone" in r["detail"]
+              for r in aud_vanish),
+          aud_vanish[-5:])
+    expect_host_error(
+        "answering escalation closed by vanished agent returns stale_escalation",
+        lambda: hosts.answer_escalation(esc_vanish, host=H1, option="yes"),
+        code="stale_escalation",
+    )
+    before_return = len(alerts_bodies())
+    hosts.host_heartbeat(H1, v=1, agents=[
+        {"agent": "reviewer", "harness": "claude-code", "state": "blocked"},
+        {"agent": "vanish-ag", "harness": "claude-code", "state": "blocked"},
+    ])
+    return_alerts = alerts_bodies()[before_return:]
+    check("vanished agent returning blocked fires 'newly blocked' alert (not suppressed)",
+          any("vanish-ag" in a and "is blocked" in a for a in return_alerts), return_alerts)
+    esc_return = f"esc-return-{RUN}"
+    before_new_esc = len(alerts_bodies())
+    r_ret = hosts.host_escalate(H1, **sample_question(esc_return, agent="vanish-ag"))
+    new_esc_alerts = alerts_bodies()[before_new_esc:]
+    check("vanished agent returning blocked can open a fresh escalation card and alert",
+          r_ret.get("duplicate") is False
+          and any(esc_return in a for a in new_esc_alerts),
+          (r_ret, new_esc_alerts))
+    # Leave H1's agent list with reviewer blocked and vanish-ag working so later tests start clean
+    hosts.host_heartbeat(H1, v=1, agents=[
+        {"agent": "reviewer", "harness": "claude-code", "state": "blocked"},
+        {"agent": "vanish-ag", "harness": "claude-code", "state": "working"},
+    ])
+
     # --- 6. Answering question cards: human-only, tier 4 bypasses ceiling 1, standing-permission,
     #        one in flight, retry after failure/expiry, host_result applied closes card, TTL outlive
     expect_host_error(

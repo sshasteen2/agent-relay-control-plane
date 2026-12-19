@@ -230,8 +230,8 @@ no REST or MCP tool for issuing commands:
   `ignore`. Answers outlive the escalation's alert TTL; only one answer may be
   in flight per escalation at a time. Escalations close when their answer is
   applied, when `ignore` is chosen, when a heartbeat reports the agent in any
-  state other than `blocked`, or when the host is revoked, forgotten, or
-  re-invited.
+  state other than `blocked`, when a heartbeat no longer lists the agent, or
+  when the host is revoked, forgotten, or re-invited.
 
 Undelivered commands live for at most `RELAY_COMMAND_TTL_SECONDS` (default
 3600); `--expires` may shorten the deadline, never lengthen it. The 15-second
