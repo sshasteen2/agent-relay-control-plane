@@ -69,6 +69,7 @@ def wait_for_port(proc, timeout=30):
 def run_mode(mode, scripts, tmp):
     db = str(Path(tmp) / f"relay-{mode}.db")
     env = {**os.environ, "RELAY_DB": db, "PYTHONUNBUFFERED": "1"}
+    env.setdefault("RELAY_FETCH_MAX_SECONDS", "2")
     args = [sys.executable, "-m", "agent_relay", "serve", "--port", str(PORT)]
     if mode == "public":
         args.append("--public")

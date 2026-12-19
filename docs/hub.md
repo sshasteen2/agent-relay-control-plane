@@ -10,8 +10,9 @@ The hub speaks **protocol v1**, as defined in
 host agents can upgrade one at a time. Each reply mirrors the request's `v`.
 See [v0 is still accepted](#v0-is-still-accepted) below.
 
-The hub records what host agents report, alerts the human, and queues
-human-issued commands via the CLI (host-side fetch/result calls follow in
+The hub records what host agents report, alerts the human, queues
+human-issued commands via the CLI, and delivers them to hosts through
+`host_fetch` and `host_result` (escalations follow in
 [#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21)).
 
 ## Joining as a host
@@ -47,7 +48,8 @@ agent calls stay strict.
 Reply:
 ```json
 {"v": 1, "registered": "laptop", "tier_ceiling": 1,
- "heartbeat_every_seconds": 30, "stale_after_seconds": 90, "versions": [0, 1]}
+ "heartbeat_every_seconds": 30, "stale_after_seconds": 90,
+ "fetch_max_seconds": 240, "versions": [0, 1]}
 ```
 
 `name` must be the invite's own name. `tier_ceiling` defaults to 1 (view) and
@@ -85,6 +87,28 @@ Agent states: `working`, `standby`, `blocked`, `idle`, `done`, `dropped`, `unkno
 `accepts_mid_turn_input` is optional and shown as `null` when not sent. Hosts
 don't send `since`: the hub keeps it per agent from its own clock, carried over
 while the state holds and reset when it changes.
+
+**`host_fetch`** (v1 only, long poll): wait for queued commands for this host.
+`wait_seconds` is optional (omitted = long-poll up to `RELAY_FETCH_MAX_SECONDS`,
+default 240; `0` or a negative value polls once and returns immediately). Commands are delivered at
+most once in issue order, and each fetch re-checks expiry, invite hash,
+`tier_ceiling`, and advertised `actions`.
+
+```json
+{"v": 1, "wait_seconds": 60}
+```
+Reply: `{"v": 1, "commands": [...]}` (or `{"v": 1, "commands": []}` on timeout).
+
+**`host_result`** (v1 only): report the outcome of a delivered command
+(`applied`, `rejected`, `expired`, `unsupported`, `failed`, or
+`submitted-unknown`), with optional `reason` and `detail`. Idempotent:
+re-sending a result for the same command id changes nothing and echoes the
+stored outcome.
+
+```json
+{"v": 1, "id": "cmd_01HXYZ...", "outcome": "applied", "reason": "", "detail": ""}
+```
+Reply: `{"v": 1, "ok": true, "id": "cmd_01HXYZ...", "outcome": "applied"}`
 
 **`list_hosts`**: anyone connected can read the machines and their agents.
 
@@ -178,7 +202,9 @@ no REST or MCP tool for issuing commands:
 
 Undelivered commands live for at most `RELAY_COMMAND_TTL_SECONDS` (default
 3600); `--expires` may shorten the deadline, never lengthen it. The 15-second
-watchdog expires overdue queued commands and alerts the human. Revoking,
+watchdog expires overdue queued commands and alerts once if a delivered command
+has no `host_result` after `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600);
+late results are still accepted. Revoking,
 replacing, or forgetting a host closes its queued commands as `rejected`,
 closes delivered commands without a result as `failed`, closes open
 escalations, and resets its `tier_ceiling` to 1.
@@ -208,3 +234,5 @@ needs nothing: the v1 hub still accepts v0 host agents.
 | `RELAY_HEARTBEAT_SECONDS` | 30 | How often the hub asks hosts to send a heartbeat |
 | `RELAY_HOST_STALE_SECONDS` | 90 | Silence after which a host is marked down |
 | `RELAY_COMMAND_TTL_SECONDS` | 3600 | Maximum lifetime for an undelivered queued command |
+| `RELAY_FETCH_MAX_SECONDS` | 240 | Cap on `host_fetch` long-poll `wait_seconds` (advertised in `host_register`) |
+| `RELAY_COMMAND_RESULT_ALERT_SECONDS` | 600 | Silence after delivery before alerting once about a missing `host_result` |

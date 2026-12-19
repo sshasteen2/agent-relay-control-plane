@@ -15,7 +15,9 @@ RELAY_HOST_STALE_SECONDS is marked down and the human is alerted.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -44,6 +46,9 @@ LIST_LIMIT, ITEM_LIMIT = 50, 80  # caps for drivers / actions lists
 LABEL_KEYS = ("node", "namespace", "workload")
 LABEL_VALUE_LIMIT = 253  # a full DNS name, e.g. a Kubernetes node name
 COMMAND_TTL_SECONDS = int(os.environ.get("RELAY_COMMAND_TTL_SECONDS", "3600"))
+COMMAND_RESULT_ALERT_SECONDS = int(os.environ.get("RELAY_COMMAND_RESULT_ALERT_SECONDS", "600"))
+FETCH_MAX_SECONDS = int(os.environ.get("RELAY_FETCH_MAX_SECONDS", "240"))
+FETCH_POLL_INTERVAL = 0.25
 MAX_QUEUED_COMMANDS_PER_HOST = 100
 PROMPT_MAX_BYTES = 8192        # 8 KB UTF-8 bytes (spec section 5)
 ESCALATION_ID_MAX_CHARS = 128  # spec section 6
@@ -223,6 +228,17 @@ def _check_version(v) -> None:
                         f"Unsupported protocol version {v!r}; this hub speaks "
                         f"{', '.join(f'v{n}' for n in SUPPORTED_VERSIONS)}.",
                         versions=list(SUPPORTED_VERSIONS))
+
+
+def _check_v1_only(v, call: str) -> None:
+    """Validate protocol version for v1-only calls (host_fetch, host_result,
+    host_escalate). v0 callers get unsupported_version in v0's flat error shape
+    (spec section 8)."""
+    if type(v) is int and v == 0:
+        raise HostError("unsupported_version",
+                        f"{call} requires protocol v1 (unsupported_version).",
+                        versions=[1])
+    _check_version(v)
 
 
 def _str_list(value, field: str) -> list[str]:
@@ -455,6 +471,7 @@ def host_register(host: str, platform: str = "", agent_version: str = "", v: int
              "stale_after_seconds": STALE_SECONDS}
     if v >= 1:
         reply["tier_ceiling"] = ceiling if ceiling is not None else DEFAULT_TIER_CEILING
+        reply["fetch_max_seconds"] = FETCH_MAX_SECONDS
         reply["versions"] = list(SUPPORTED_VERSIONS)
     return reply
 
@@ -950,6 +967,283 @@ def expire_commands(now_ts: str | None = None) -> list[str]:
     return expired
 
 
+
+def _invite_hash(host: str) -> str | None:
+    with _con() as con:
+        row = con.execute("SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+    return row["token_hash"] if row else None
+
+
+def _claim_commands(host: str, *, touch_fetch: bool,
+                    expect_hash: str | None = None) -> list[dict]:
+    """Atomically check and claim all eligible queued commands for host.
+    Re-checks expiry, invite_hash, tier_ceiling, and advertised actions inside
+    BEGIN IMMEDIATE. Eligible commands move to 'delivered' (at-most-once) and
+    are returned as spec section 5 envelopes in issue order."""
+    ts = now()
+    envelopes: list[dict] = []
+    with _con() as con:
+        con.execute("BEGIN IMMEDIATE")
+        host_row = con.execute(
+            "SELECT actions, tier_ceiling FROM hosts WHERE name=?", (host,)
+        ).fetchone()
+        if host_row is None:
+            raise HostError("unknown_host",
+                            f"Host '{host}' is not registered. Call host_register first.")
+        is_host = con.execute(
+            "SELECT 1 FROM host_invites WHERE name=?", (host,)
+        ).fetchone()
+        if not is_host:
+            raise HostError("unauthorized",
+                            f"'{host}' has an agent invite, not a host invite. The human "
+                            f"creates host invites with: relay invite {host} --host", 403)
+        inv = con.execute(
+            "SELECT token_hash FROM invites WHERE agent=?", (host,)
+        ).fetchone()
+        if inv is None:
+            raise HostError("unauthorized",
+                            f"Host '{host}' has no active host invite.", 401)
+        invite_hash = inv["token_hash"]
+        if expect_hash is not None and invite_hash != expect_hash:
+            # The host was re-invited while this fetch waited: the caller holds
+            # the old secret, so it must not receive the new invite's commands.
+            raise HostError("unauthorized",
+                            f"Host '{host}' was re-invited; this secret is no longer valid.",
+                            401)
+
+        if touch_fetch:
+            con.execute("UPDATE hosts SET last_fetch_at=? WHERE name=?", (ts, host))
+
+        advertised = _json_list(host_row["actions"]) or []
+        ceiling = (host_row["tier_ceiling"] if host_row["tier_ceiling"] is not None
+                   else DEFAULT_TIER_CEILING)
+
+        rows = con.execute(
+            "SELECT * FROM host_commands WHERE host=? AND state='queued' ORDER BY rowid",
+            (host,)).fetchall()
+        for r in rows:
+            target = f"{host}/{r['agent']}" if r["agent"] else host
+            if r["expires_at"] <= ts:
+                con.execute(
+                    "UPDATE host_commands SET state='closed', completed_at=?, "
+                    "outcome='expired', reason='ttl_expired' "
+                    "WHERE id=? AND state='queued'",
+                    (ts, r["id"]))
+                audit(con, "hub", "command_expired", tier=r["tier"], target=target,
+                      result="expired",
+                      detail=f"id={r['id']} action={r['action']} expires_at={r['expires_at']}")
+                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') "
+                            "expired before delivery.")
+                continue
+            if r["invite_hash"] != invite_hash:
+                con.execute(
+                    "UPDATE host_commands SET state='closed', completed_at=?, "
+                    "outcome='rejected', reason='invite_mismatch' "
+                    "WHERE id=? AND state='queued'",
+                    (ts, r["id"]))
+                audit(con, "hub", "command_rejected", tier=r["tier"], target=target,
+                      result="rejected",
+                      detail=f"id={r['id']} action={r['action']} reason=invite_mismatch")
+                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') "
+                            "rejected: invite_mismatch.")
+                continue
+            if r["tier"] != 4 and r["tier"] > ceiling:
+                con.execute(
+                    "UPDATE host_commands SET state='closed', completed_at=?, "
+                    "outcome='rejected', reason='ceiling_lowered' "
+                    "WHERE id=? AND state='queued'",
+                    (ts, r["id"]))
+                audit(con, "hub", "command_rejected", tier=r["tier"], target=target,
+                      result="rejected",
+                      detail=f"id={r['id']} action={r['action']} reason=ceiling_lowered")
+                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') "
+                            f"rejected: tier ceiling is {ceiling}.")
+                continue
+            if r["action"] not in advertised:
+                con.execute(
+                    "UPDATE host_commands SET state='closed', completed_at=?, "
+                    "outcome='unsupported', reason='unsupported_action' "
+                    "WHERE id=? AND state='queued'",
+                    (ts, r["id"]))
+                audit(con, "hub", "command_unsupported", tier=r["tier"], target=target,
+                      result="unsupported",
+                      detail=f"id={r['id']} action={r['action']} reason=unsupported_action")
+                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') closed as "
+                            f"unsupported: host no longer advertises '{r['action']}'.")
+                continue
+
+            if con.execute(
+                "UPDATE host_commands SET state='delivered', delivered_at=? "
+                "WHERE id=? AND state='queued'",
+                (ts, r["id"])
+            ).rowcount:
+                audit(con, host, "command_delivered", tier=r["tier"], target=target,
+                      result="delivered",
+                      detail=f"id={r['id']} action={r['action']}")
+                envelopes.append({
+                    "v": 1,
+                    "id": r["id"],
+                    "action": r["action"],
+                    "args": json.loads(r["args"]) if r["args"] else {},
+                    "tier": r["tier"],
+                    "issued_by": r["issued_by"],
+                    "ts": r["issued_at"],
+                    "expires_at": r["expires_at"],
+                })
+    return envelopes
+
+
+def _has_queued_or_invalid(host: str, expect_hash: str | None = None) -> bool:
+    """Read-only poll check: True if host has a queued command or its invite/
+    registration changed while waiting (so the fetch loop should wake up)."""
+    with _con() as con:
+        if con.execute(
+            "SELECT 1 FROM host_commands WHERE host=? AND state='queued' LIMIT 1",
+            (host,)).fetchone():
+            return True
+        if not con.execute("SELECT 1 FROM host_invites WHERE name=?", (host,)).fetchone():
+            return True
+        inv = con.execute("SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+        if inv is None or (expect_hash is not None and inv["token_hash"] != expect_hash):
+            return True
+        if not con.execute("SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone():
+            return True
+    return False
+
+
+async def host_fetch(host: str, wait_seconds: int | float | None = None,
+                     v: int = 0) -> dict:
+    """Host agent call (v1 only): long-poll for queued commands for this host.
+
+    When wait_seconds is omitted, long-polls up to RELAY_FETCH_MAX_SECONDS
+    (default 240); 0 or a negative value polls once and returns immediately.
+    Positive values are capped at RELAY_FETCH_MAX_SECONDS. Commands are claimed
+    at most once inside BEGIN IMMEDIATE; no write lock is held while waiting.
+    """
+    if not is_host_invite(host):
+        raise HostError("unauthorized",
+                        f"'{host}' has an agent invite, not a host invite. The human "
+                        f"creates host invites with: relay invite {host} --host", 403)
+    _check_v1_only(v, "host_fetch")
+    if wait_seconds is None:
+        wait = float(max(0, FETCH_MAX_SECONDS))
+    else:
+        if (isinstance(wait_seconds, bool)
+                or not isinstance(wait_seconds, (int, float))
+                or not math.isfinite(wait_seconds)):
+            raise HostError("bad_request",
+                            "wait_seconds must be a finite number.")
+        wait = 0.0 if wait_seconds <= 0 else min(float(wait_seconds), float(FETCH_MAX_SECONDS))
+
+    start_hash = _invite_hash(host)
+    cmds = _claim_commands(host, touch_fetch=True, expect_hash=start_hash)
+    if cmds or wait <= 0:
+        return {"v": 1, "commands": cmds}
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return {"v": 1, "commands": []}
+        await asyncio.sleep(min(FETCH_POLL_INTERVAL, remaining))
+        if _has_queued_or_invalid(host, start_hash):
+            cmds = _claim_commands(host, touch_fetch=False, expect_hash=start_hash)
+            if cmds:
+                return {"v": 1, "commands": cmds}
+
+
+def host_result(host: str, id: str = "", outcome: str = "", reason: str = "",
+                detail: str = "", v: int = 0) -> dict:
+    """Host agent call (v1 only): report the outcome of a delivered command.
+
+    Idempotent: re-sending a result for an already-closed delivered command
+    changes nothing and echoes the stored outcome (spec section 7).
+    """
+    if not is_host_invite(host):
+        raise HostError("unauthorized",
+                        f"'{host}' has an agent invite, not a host invite. The human "
+                        f"creates host invites with: relay invite {host} --host", 403)
+    _check_v1_only(v, "host_result")
+    if not isinstance(id, str) or not id.strip():
+        raise HostError("bad_request", "host_result requires a non-empty string 'id'.")
+    if not isinstance(outcome, str) or outcome not in COMMAND_OUTCOMES:
+        raise HostError("bad_request",
+                        f"outcome must be one of {COMMAND_OUTCOMES}, got {outcome!r}.")
+    if reason is None:
+        reason = ""
+    if not isinstance(reason, str):
+        raise HostError("bad_request", "reason must be a string.")
+    if detail is None:
+        detail = ""
+    if not isinstance(detail, str):
+        raise HostError("bad_request", "detail must be a string.")
+
+    with _con() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT * FROM host_commands WHERE id=?", (id,)).fetchone()
+        if row is None or row["host"] != host:
+            raise HostError("bad_request", f"Unknown command '{id}'.")
+        if row["state"] == "queued":
+            raise HostError("bad_request",
+                            f"Command '{id}' has not been delivered yet.")
+        if row["state"] == "closed":
+            if row["delivered_at"] is None:
+                raise HostError("bad_request",
+                                f"Command '{id}' was never delivered.")
+            return {"v": 1, "ok": True, "id": id, "outcome": row["outcome"]}
+
+        ts = now()
+        clean_reason = reason[:200] or None
+        clean_detail = detail[:2000] or None
+        con.execute(
+            "UPDATE host_commands SET state='closed', completed_at=?, "
+            "outcome=?, reason=?, detail=? WHERE id=? AND state='delivered'",
+            (ts, outcome, clean_reason, clean_detail, id))
+        target = f"{host}/{row['agent']}" if row["agent"] else host
+        parts = [f"id={id}", f"action={row['action']}"]
+        if clean_reason:
+            parts.append(f"reason={clean_reason}")
+        if clean_detail:
+            parts.append(f"detail={clean_detail[:200]}")
+        audit(con, host, "command_result", tier=row["tier"], target=target,
+              result=outcome, detail=" ".join(parts))
+    return {"v": 1, "ok": True, "id": id, "outcome": outcome}
+
+
+def check_overdue_commands(now_ts: str | None = None) -> list[str]:
+    """Alert the human once for delivered commands with no host_result past
+    COMMAND_RESULT_ALERT_SECONDS. Commands stay 'delivered' so a late result is
+    still accepted. Does zero writes when nothing is overdue."""
+    now_dt = _parse(now_ts) if now_ts else datetime.now(timezone.utc)
+    cutoff = (now_dt - timedelta(seconds=COMMAND_RESULT_ALERT_SECONDS)).isoformat(
+        timespec="seconds")
+    ts = now_ts or now()
+    with _con() as con:
+        due = con.execute(
+            "SELECT id, host, agent, action, tier, delivered_at FROM host_commands "
+            "WHERE state='delivered' AND overdue_alerted_at IS NULL "
+            "AND delivered_at IS NOT NULL AND delivered_at <= ? ORDER BY rowid",
+            (cutoff,)).fetchall()
+        if not due:
+            return []
+        alerted = []
+        con.execute("BEGIN IMMEDIATE")
+        for r in due:
+            if con.execute(
+                "UPDATE host_commands SET overdue_alerted_at=? "
+                "WHERE id=? AND state='delivered' AND overdue_alerted_at IS NULL",
+                (ts, r["id"])
+            ).rowcount:
+                target = f"{r['host']}/{r['agent']}" if r["agent"] else r["host"]
+                audit(con, "hub", "command_result_overdue", tier=r["tier"], target=target,
+                      result="overdue",
+                      detail=f"id={r['id']} action={r['action']} delivered_at={r['delivered_at']}")
+                _alert(con, f"Command {r['id']} ({r['action']} on '{r['host']}') was "
+                            f"delivered at {r['delivered_at']} and has no result yet.")
+                alerted.append(r["id"])
+    return alerted
+
 def forget_host(host: str) -> bool:
     """Human only: remove a host from the status view and cut it off. Its host
     invite is revoked, so it can't re-register; to bring the machine back, create
@@ -975,5 +1269,6 @@ def run_watchdog(stop_event, every: float = 15.0) -> None:
         try:
             check_dropoffs()
             expire_commands()
+            check_overdue_commands()
         except Exception as e:  # keep the watchdog alive
             print(f"[watchdog] {e}", flush=True)
