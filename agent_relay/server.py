@@ -400,7 +400,7 @@ def serve_http(host: str, port: int, public: bool = False) -> None:
     else:
         app = mcp.streamable_http_app(host=host)
     if public:  # internet exposure turns strict mode on, unless the human chose
-        strict = core.set_strict(True, actor="relay", only_if_unset=True, actor_class="relay")
+        strict = core.enable_strict_if_unset()
         if strict["changed"]:
             print("Strict mode is now on (first --public start). Agents message only "
                   "the pairs the human allows: relay allow <a> <b>.")

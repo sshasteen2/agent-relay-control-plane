@@ -82,7 +82,7 @@ async def main():
         code, r = http(f"/a/{tb}/api/send_message", {"to": A, "body": "before the grant"})
         check("strict mode: invited agents need a grant to talk",
               code == 400 and f"relay allow {B} {A}" in r["error"], (code, r))
-        core.allow(A, B)
+        core.allow(A, B, actor=core.HUMAN)
 
         waiter = asyncio.create_task(a.call_tool("wait_for_messages", {"timeout_seconds": 20}))
         await asyncio.sleep(2)
@@ -116,7 +116,7 @@ async def main():
     check("expired claim can be taken over", r.get("claimed") == f"pub-{RUN}.py", r)
     core.release(B, f"pub-{RUN}.py")
 
-    core.deny(A, B)
+    core.deny(A, B, actor=core.HUMAN)
     core.revoke_invite(A)
     print("\nALL PASSED" if not check.failed else "\nSOME CHECKS FAILED")
     sys.exit(1 if check.failed else 0)

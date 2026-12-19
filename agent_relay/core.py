@@ -81,11 +81,14 @@ def _db() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
-    # Seed the owner's broadcast capability only when it's missing: an
-    # INSERT OR IGNORE would take the write lock on every connection, reads too.
-    if not con.execute("SELECT 1 FROM class_capabilities WHERE class='owner' "
-                       "AND capability='broadcast'").fetchone():
-        con.execute("INSERT OR IGNORE INTO class_capabilities VALUES ('owner', 'broadcast')")
+    # Seed the owner's capabilities only when missing: an INSERT OR IGNORE
+    # would take the write lock on every connection, reads too.
+    have = {r[0] for r in con.execute(
+        "SELECT capability FROM class_capabilities WHERE class='owner'")}
+    missing = [cap for cap in OWNER_CAPABILITIES if cap not in have]
+    if missing:
+        con.executemany("INSERT OR IGNORE INTO class_capabilities VALUES ('owner', ?)",
+                        [(cap,) for cap in missing])
         con.commit()
     return con
 
@@ -221,9 +224,11 @@ def propose_brief_change(agent: str, proposal: str) -> dict:
 # for agents. Identity classes and capabilities are data: no row in
 # identity_classes means class "agent", except the "human" alias, which is the
 # first "owner". Owner-class identities are reachable by anyone and may reach
-# anyone. Only the human's CLI changes the matrix; there is no agent tool for it.
+# anyone. Changing the matrix requires the 'matrix.manage' capability (seeded on
+# 'owner'); today only the local CLI holds an owner-class credential.
 
 STRICT_STATES = ("on", "off")
+OWNER_CAPABILITIES = ("broadcast", "matrix.manage")
 
 
 def _setting(con, key: str) -> str | None:
@@ -290,27 +295,58 @@ def _carry_over(con, actor: str, actor_class: str | None) -> list[list[str]]:
     return carried
 
 
-def set_strict(on: bool, actor: str = HUMAN, only_if_unset: bool = False,
-               actor_class: str | None = None) -> dict:
-    """Turn strict mode on or off. The first time it turns on, pairs that already
-    talked are carried over (only then, so time spent off can't widen it later).
-    only_if_unset: for serve --public, which never overrides the human's choice."""
+def _check_manage(con, actor: str, action: str, target: str = "") -> str | None:
+    """Gate matrix changes on the 'matrix.manage' capability."""
+    if actor and "matrix.manage" in _capabilities(con, actor):
+        return None
+    _core_audit(con, actor or "(unknown)", action, target, "refused",
+                "missing capability: matrix.manage", verified=bool(actor))
+    return (f"'{actor or '(none)'}' doesn't have the 'matrix.manage' capability. "
+            "Only an identity with 'matrix.manage' (owner class; today, the local "
+            "relay CLI) can change the messaging matrix.")
+
+
+def _apply_strict(con, on: bool, actor: str, only_if_unset: bool,
+                  actor_class: str | None) -> dict:
+    was = _setting(con, "strict_mode") or "unset"
+    if only_if_unset and was != "unset":
+        return {"strict": was, "changed": False, "carried_over": []}
+    state = "on" if on else "off"
+    if state == was:
+        return {"strict": was, "changed": False, "carried_over": []}
+    _put_setting(con, "strict_mode", state)
+    _core_audit(con, actor, f"strict_{state}", detail=f"was {was}",
+                actor_class=actor_class)
+    carried = []
+    if on and not _setting(con, "strict_first_on_at"):
+        _put_setting(con, "strict_first_on_at", now())
+        carried = _carry_over(con, actor, actor_class)
+    return {"strict": state, "changed": state != was, "carried_over": carried}
+
+
+def enable_strict_if_unset() -> dict:
+    """For serve --public: turn strict mode on only when it's still unset.
+    Never turns strict mode off or overrides the operator's choice."""
     with _db() as con:
         con.execute("BEGIN IMMEDIATE")  # one process decides the first carry-over
-        was = _setting(con, "strict_mode") or "unset"
-        if only_if_unset and was != "unset":
-            return {"strict": was, "changed": False, "carried_over": []}
-        state = "on" if on else "off"
-        if state == was:
-            return {"strict": was, "changed": False, "carried_over": []}
-        _put_setting(con, "strict_mode", state)
-        _core_audit(con, actor, f"strict_{state}", detail=f"was {was}",
-                    actor_class=actor_class)
-        carried = []
-        if on and not _setting(con, "strict_first_on_at"):
-            _put_setting(con, "strict_first_on_at", now())
-            carried = _carry_over(con, actor, actor_class)
-    return {"strict": state, "changed": state != was, "carried_over": carried}
+        return _apply_strict(con, True, actor="relay", only_if_unset=True,
+                             actor_class="relay")
+
+
+def set_strict(on: bool, actor: str = "") -> dict:
+    """Turn strict mode on or off (requires 'matrix.manage'). The first time it
+    turns on, pairs that already talked are carried over (only then, so time
+    spent off can't widen it later)."""
+    refused = None
+    with _db() as con:
+        con.execute("BEGIN IMMEDIATE")  # one process decides the first carry-over
+        refused = _check_manage(con, actor, f"strict_{'on' if on else 'off'}")
+        if not refused:
+            result = _apply_strict(con, on, actor=actor, only_if_unset=False,
+                                   actor_class=None)
+    if refused:
+        raise RelayError(refused)
+    return result
 
 
 def carried_lines(pairs: list[list[str]]) -> list[str]:
@@ -349,47 +385,59 @@ def _check_broadcast_args(b: str, one_way: bool, broadcast: bool) -> None:
 
 
 def allow(a: str, b: str = "", one_way: bool = False, broadcast: bool = False,
-          actor: str = HUMAN) -> dict:
-    """Human only (the CLI): let a message b, and b message a unless one_way.
+          actor: str = "") -> dict:
+    """Requires 'matrix.manage': let a message b, and b message a unless one_way.
     broadcast: let a message 'all' instead."""
-    _check_broadcast_args(b, one_way, broadcast)
+    target = f"{a}->all" if broadcast else f"{a}->{b}"
+    refused = None
     with _db() as con:
-        if broadcast:
-            _check_name(con, a)
-            con.execute("INSERT OR IGNORE INTO identity_capabilities VALUES (?,?,?)",
-                        (a, "broadcast", now()))
-            _core_audit(con, actor, "allow", f"{a}->all")
-            return {"allowed": [f"{a}->all"]}
-        done = []
-        for x, y in _directions(con, a, b, one_way):
-            con.execute("INSERT INTO message_grants VALUES (?,?,'',?,?) "
-                        "ON CONFLICT (sender, recipient, thread) DO UPDATE SET "
-                        "granted_at=excluded.granted_at, "
-                        "source=excluded.source", (x, y, now(), "human"))
-            _core_audit(con, actor, "allow", f"{x}->{y}")
-            done.append(f"{x}->{y}")
+        refused = _check_manage(con, actor, "allow", target)
+        if not refused:
+            _check_broadcast_args(b, one_way, broadcast)
+            if broadcast:
+                _check_name(con, a)
+                con.execute("INSERT OR IGNORE INTO identity_capabilities VALUES (?,?,?)",
+                            (a, "broadcast", now()))
+                _core_audit(con, actor, "allow", f"{a}->all")
+                return {"allowed": [f"{a}->all"]}
+            done = []
+            for x, y in _directions(con, a, b, one_way):
+                con.execute("INSERT INTO message_grants VALUES (?,?,'',?,?) "
+                            "ON CONFLICT (sender, recipient, thread) DO UPDATE SET "
+                            "granted_at=excluded.granted_at, "
+                            "source=excluded.source", (x, y, now(), "human"))
+                _core_audit(con, actor, "allow", f"{x}->{y}")
+                done.append(f"{x}->{y}")
+    if refused:
+        raise RelayError(refused)
     return {"allowed": done}
 
 
 def deny(a: str, b: str = "", one_way: bool = False, broadcast: bool = False,
-         actor: str = HUMAN) -> dict:
-    """Human only (the CLI): remove grants. Strict mode denies by default, so
-    removing a grant is all it takes."""
-    _check_broadcast_args(b, one_way, broadcast)
+         actor: str = "") -> dict:
+    """Requires 'matrix.manage': remove grants. Strict mode denies by default,
+    so removing a grant is all it takes."""
+    target = f"{a}->all" if broadcast else f"{a}->{b}"
+    refused = None
     with _db() as con:
-        if broadcast:
-            _check_name(con, a)
-            gone = con.execute("DELETE FROM identity_capabilities WHERE identity=? AND "
-                               "capability='broadcast'", (a,)).rowcount
-            _core_audit(con, actor, "deny", f"{a}->all", detail="" if gone else "had no grant")
-            return {"removed": [f"{a}->all"] if gone else []}
-        done = []
-        for x, y in _directions(con, a, b, one_way):
-            gone = con.execute("DELETE FROM message_grants WHERE sender=? AND recipient=?",
-                               (x, y)).rowcount
-            _core_audit(con, actor, "deny", f"{x}->{y}", detail="" if gone else "had no grant")
-            if gone:
-                done.append(f"{x}->{y}")
+        refused = _check_manage(con, actor, "deny", target)
+        if not refused:
+            _check_broadcast_args(b, one_way, broadcast)
+            if broadcast:
+                _check_name(con, a)
+                gone = con.execute("DELETE FROM identity_capabilities WHERE identity=? AND "
+                                   "capability='broadcast'", (a,)).rowcount
+                _core_audit(con, actor, "deny", f"{a}->all", detail="" if gone else "had no grant")
+                return {"removed": [f"{a}->all"] if gone else []}
+            done = []
+            for x, y in _directions(con, a, b, one_way):
+                gone = con.execute("DELETE FROM message_grants WHERE sender=? AND recipient=?",
+                                   (x, y)).rowcount
+                _core_audit(con, actor, "deny", f"{x}->{y}", detail="" if gone else "had no grant")
+                if gone:
+                    done.append(f"{x}->{y}")
+    if refused:
+        raise RelayError(refused)
     return {"removed": done}
 
 

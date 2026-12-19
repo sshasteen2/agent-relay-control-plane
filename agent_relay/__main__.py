@@ -218,7 +218,7 @@ def main() -> None:
                   f"{e['target'] or ''} {e['result']} {e['detail'] or ''}".rstrip())
     elif a.cmd == "strict":
         if a.state:
-            r = core.set_strict(a.state == "on")
+            r = core.set_strict(a.state == "on", actor=core.HUMAN)
             print(f"Strict mode is {r['strict']}." + ("" if r["changed"] else " (unchanged)"))
             for line in core.carried_lines(r["carried_over"]):
                 print(line)
@@ -229,7 +229,7 @@ def main() -> None:
     elif a.cmd in ("allow", "deny"):
         fn = core.allow if a.cmd == "allow" else core.deny
         try:
-            r = fn(a.a, a.b, one_way=a.one_way, broadcast=a.broadcast)
+            r = fn(a.a, a.b, one_way=a.one_way, broadcast=a.broadcast, actor=core.HUMAN)
         except core.RelayError as e:
             sys.exit(str(e))
         done = r.get("allowed", r.get("removed"))

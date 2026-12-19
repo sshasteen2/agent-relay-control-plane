@@ -112,10 +112,10 @@ async def main():
           send(A, C, verified=False) == "sent")
 
     # The human allows A <-> B before strict mode is ever on: that stays theirs.
-    core.allow(A, B)
+    core.allow(A, B, actor=H)
 
     # serve --public turns strict mode on only when it's unset.
-    r = core.set_strict(True, actor="relay", only_if_unset=True, actor_class="relay")
+    r = core.enable_strict_if_unset()
     pairs = [p for p in r["carried_over"] if RUN in p[0]]
     check("--public turns strict mode on the first time", r["strict"] == "on" and r["changed"], r)
     check("carry-over: direct and named-list pairs, not broadcasts, the human, "
@@ -133,19 +133,19 @@ async def main():
     check("carried pairs are shown for review, without the human's own grant",
           any(f"{A} <-> {C}" in line for line in lines) and "relay deny" in lines[-1]
           and not any(f"{A} <-> {B}" in line for line in lines), lines)
-    r = core.set_strict(True, actor="relay", only_if_unset=True, actor_class="relay")
+    r = core.enable_strict_if_unset()
     check("--public again changes nothing", r == {"strict": "on", "changed": False,
                                                     "carried_over": []}, r)
 
     # Off, more talk, on again: nothing new is carried over.
-    core.deny(A, C)
-    core.set_strict(False)
+    core.deny(A, C, actor=H)
+    core.set_strict(False, actor=H)
     check("the human can turn it off", core.strict_mode() == "off")
-    r = core.set_strict(True, actor="relay", only_if_unset=True)
+    r = core.enable_strict_if_unset()
     check("--public never overrides the human's 'off'", core.strict_mode() == "off" and
           not r["changed"], r)
     check("off: unallowed pair can talk", send(A, C) == "sent")
-    r = core.set_strict(True)
+    r = core.set_strict(True, actor=H)
     check("turning it back on carries nothing new over",
           r["changed"] and r["carried_over"] == [] and (A, C, "") not in grants(), (r, grants()))
 
@@ -170,22 +170,22 @@ async def main():
           "nothing was sent" in err and f"relay allow {A} {C}" in err, err)
     check("strict: refused messages are not stored", messages() == n + 1, (messages(), n))
 
-    core.allow(A, C)
+    core.allow(A, C, actor=H)
     check("allow is two-way", send(A, C) == "sent" and send(C, A) == "sent")
     check("an explicit allow is marked human", grants()[(A, C, "")] == "human", grants())
-    core.deny(A, C)
-    core.allow(C, A, one_way=True)
+    core.deny(A, C, actor=H)
+    core.allow(C, A, one_way=True, actor=H)
     check("--one-way allows one direction only",
           send(C, A) == "sent" and f"relay allow {A} {C}" in send(A, C))
-    check("deny removes the grant", core.deny(C, A, one_way=True)["removed"] == [f"{C}->{A}"]
+    check("deny removes the grant", core.deny(C, A, one_way=True, actor=H)["removed"] == [f"{C}->{A}"]
           and f"relay allow {C} {A}" in send(C, A))
 
     check("strict: broadcast needs its own grant", f"relay allow {A} --broadcast" in send(A, "all"))
     check("a broadcast grant doesn't come from pair grants", f"relay allow {B} --broadcast" in
           send(B, f"{A},all"))
-    core.allow(A, broadcast=True)
+    core.allow(A, broadcast=True, actor=H)
     check("allow --broadcast lets it message all", send(A, "all") == "sent")
-    core.deny(A, broadcast=True)
+    core.deny(A, broadcast=True, actor=H)
     check("deny --broadcast takes it back", "--broadcast" in send(A, "all"))
 
     check("the human is always reachable", send(C, H) == "sent")
@@ -208,7 +208,7 @@ async def main():
     for args, kw in bad_calls:
         for fn in (core.allow, core.deny):
             try:
-                fn(*args, **kw)
+                fn(*args, actor=H, **kw)
                 check(f"{fn.__name__}{args} {kw} refused", False)
             except core.RelayError:
                 check(f"{fn.__name__}{args} {kw} refused", True)
@@ -247,8 +247,69 @@ async def main():
         r = data(await anon.call_tool("send_message", {"agent": A, "to": B, "body": "x"}))
         check("MCP without an invite is refused in strict mode", "strict mode" in r.get("error", ""), r)
 
+    # Capability gate: allow, deny and set_strict require 'matrix.manage'.
+    def expect_refused(label, fn):
+        try:
+            fn()
+            check(label, False, "succeeded unexpectedly")
+        except core.RelayError as e:
+            check(label, "matrix.manage" in str(e), str(e))
+
+    expect_refused("agent-class actor refused on core.allow (broadcast)",
+                   lambda: core.allow(A, broadcast=True, actor=A))
+    check("refused agent allow granted no broadcast",
+          A not in core.list_grants()["broadcast"], core.list_grants()["broadcast"])
+    expect_refused("agent-class actor refused on core.allow (pair)",
+                   lambda: core.allow(A, C, actor=A))
+    check("refused agent allow created no pair grant", (A, C, "") not in grants(), grants())
+    expect_refused("agent-class actor refused on core.deny",
+                   lambda: core.deny(A, B, actor=A))
+    check("refused agent deny left existing grant intact",
+          (A, B, "") in grants() and (B, A, "") in grants(), grants())
+    expect_refused("agent-class actor refused on core.set_strict",
+                   lambda: core.set_strict(False, actor=A))
+    check("refused agent set_strict left strict mode on",
+          core.strict_mode() == "on", core.strict_mode())
+    expect_refused("missing actor refused on core.allow (no silent human default)",
+                   lambda: core.allow(A, C))
+    expect_refused("missing actor refused on core.deny",
+                   lambda: core.deny(A, B))
+    expect_refused("missing actor refused on core.set_strict",
+                   lambda: core.set_strict(False))
+    refused_mgr = [e for e in core.list_core_audit(1000)
+                   if e["result"] == "refused" and e["actor"] == A
+                   and "matrix.manage" in (e["detail"] or "")]
+    check("agent matrix.manage refusals are audited with actor_class 'agent'",
+          {e["action"] for e in refused_mgr} >= {"allow", "deny", "strict_off"}
+          and all(e["actor_class"] == "agent" for e in refused_mgr), refused_mgr)
+
+    # Another owner-class identity holds matrix.manage via class_capabilities.
+    mgr = f"mx-mgr-{RUN}"
+    with core._db() as con:
+        con.execute("INSERT INTO identity_classes VALUES (?, 'owner')", (mgr,))
+    try:
+        check("owner-class identity can call core.allow",
+              core.allow(A, C, one_way=True, actor=mgr)["allowed"] == [f"{A}->{C}"])
+        check("owner-class identity can call core.deny",
+              core.deny(A, C, one_way=True, actor=mgr)["removed"] == [f"{A}->{C}"])
+        check("owner-class identity can call core.set_strict",
+              core.set_strict(False, actor=mgr)["strict"] == "off"
+              and core.set_strict(True, actor=mgr)["strict"] == "on")
+    finally:
+        with core._db() as con:
+            con.execute("DELETE FROM identity_classes WHERE identity=?", (mgr,))
+
+    # Upgrading a DB that only had 'broadcast' seeds 'matrix.manage' without breaking reads.
+    with core._db() as con:
+        con.execute("DELETE FROM class_capabilities WHERE class='owner' AND capability='matrix.manage'")
+    with core._db() as con:
+        caps = {r[0] for r in con.execute(
+            "SELECT capability FROM class_capabilities WHERE class='owner'")}
+    check("missing owner capability is re-seeded on open",
+          {"broadcast", "matrix.manage"} <= caps, caps)
+
     # Nobody unverified sends as the human, strict mode or not.
-    core.set_strict(False)
+    core.set_strict(False, actor=H)
     check("the core refuses an unverified 'human' sender even with strict mode off",
           "relay CLI" in send(H, A, verified=False))
 
