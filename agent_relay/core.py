@@ -454,6 +454,13 @@ def list_grants() -> dict:
         }
 
 
+def audit_impersonation(actor: str, target: str = "") -> None:
+    """Record a transport-level attempt to speak as the human."""
+    with _db() as con:
+        _core_audit(con, actor, "message_refused", target, "refused",
+                    "impersonating the human", verified=False)
+
+
 def list_core_audit(limit: int = 50) -> list[dict]:
     with _db() as con:
         rows = _rows(con.execute("SELECT * FROM core_audit ORDER BY id DESC LIMIT ?",
@@ -487,12 +494,14 @@ def send_message(agent: str, to: str, body: str, thread: str = "general",
     recipients = [r.strip() for r in to.split(",") if r.strip()]
     if not recipients:
         raise RelayError("'to' needs an agent name, a comma list, or 'all'.")
-    if agent == HUMAN and not verified:
-        raise RelayError("Only the human's own relay CLI can send as 'human'.")
     refused = None
     with _db() as con:
         strict = _setting(con, "strict_mode") == "on"
-        if strict and not verified:
+        if agent == HUMAN and not verified:
+            refused = "Only the human's own relay CLI can send as 'human'."
+            _core_audit(con, agent, "message_refused", ",".join(recipients), "refused",
+                        "impersonating the human", verified=False)
+        elif strict and not verified:
             refused = ("This relay is in strict mode: sending needs your own invite. "
                        "Connect with your invite URL (the human creates one with "
                        "relay invite <name>), then retry.")

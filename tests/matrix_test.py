@@ -308,10 +308,29 @@ async def main():
     check("missing owner capability is re-seeded on open",
           {"broadcast", "matrix.manage"} <= caps, caps)
 
-    # Nobody unverified sends as the human, strict mode or not.
+    # Nobody unverified sends as the human, strict mode or not — and every
+    # impersonation attempt (core, REST, MCP) leaves an audit row.
     core.set_strict(False, actor=H)
+    def imp_rows():
+        return [e for e in core.list_core_audit(1000)
+                if e["action"] == "message_refused" and e["actor"] == H
+                and e["detail"] == "impersonating the human" and e["actor_class"] is None]
+
+    before_imp = len(imp_rows())
     check("the core refuses an unverified 'human' sender even with strict mode off",
           "relay CLI" in send(H, A, verified=False))
+    check("core impersonation attempt is audited with no actor class",
+          len(imp_rows()) == before_imp + 1, imp_rows()[-2:])
+
+    code, r = http("/api/send_message", {"agent": H, "to": A, "body": "x"})
+    check("REST self-declared 'human' is refused and audited",
+          code == 400 and "reserved" in r.get("error", "")
+          and len(imp_rows()) == before_imp + 2, (code, r, len(imp_rows())))
+    async with Client(f"{BASE}/mcp") as anon:
+        r = data(await anon.call_tool("send_message", {"agent": H, "to": A, "body": "x"}))
+        check("MCP self-declared 'human' is refused and audited",
+              "reserved" in r.get("error", "") and len(imp_rows()) == before_imp + 3,
+              (r, len(imp_rows())))
 
     # An older relay (no matrix) still runs on this database, and fails open.
     con = sqlite3.connect(core.DB_PATH)

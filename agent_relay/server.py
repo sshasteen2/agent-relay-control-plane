@@ -49,8 +49,10 @@ def _resolve(verified: str | None, agent: str) -> str:
     if not agent:
         raise core.RelayError("Pass your relay name as 'agent'.")
     if agent in (core.HUMAN, "all"):
-        # The human speaks through the relay CLI (relay say, relay nudge), never
-        # over MCP or REST, so nobody can send as them by naming themselves.
+        # Today only the local CLI holds an owner-class credential; MCP and REST
+        # refuse self-declared 'human' and 'all' before reaching the core.
+        if agent == core.HUMAN:
+            core.audit_impersonation(agent)
         raise core.RelayError(f"'{agent}' is reserved. Pass your own relay name as 'agent'.")
     return agent
 
