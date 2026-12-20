@@ -162,8 +162,8 @@ table (one row per component, since `relay.db` is shared with the relay core).
 Upgrades only add: new tables, or new nullable columns, never on a table an
 older hub inserts into without naming columns. Per-agent fields therefore live
 in `host_agent_meta`, not `host_agents`. So rolling back is just running the
-previous version; `tests/migration_test.py` proves it by replaying the v0 hub's
-SQL against an upgraded database.
+previous version; `tests/migration_test.py` proves it by replaying both the v0
+and schema-2 hub's SQL against an upgraded database.
 
 The host agents have to roll back with the hub, though. Since #15 the host
 agent sends `v: 1`, and a v0 hub refuses any version but 0. So after the hub
