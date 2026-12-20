@@ -124,7 +124,7 @@ reshaping tables (#8):
 ## The core audit
 
 `core_audit` records grants (`allow`), revocations (`deny`), `strict_on` and
-`strict_off`, `carried_over` pairs, and refused messages (`message_refused`),
+`strict_off`, `carried_over` directions, and refused messages (`message_refused`),
 each with the actor and their identity class. An unverified sender's class is
 left empty, since their name is only what they claimed. Allowed messages aren't
 logged here: the messages table is already their record. `relay audit` shows
