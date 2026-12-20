@@ -32,6 +32,7 @@ and recorded in [docs/decisions.md](docs/decisions.md):
 | Protocol spec | [#2](https://github.com/sshasteen2/agent-relay-control-plane/issues/2), [docs/host-agent-protocol.md](docs/host-agent-protocol.md) | Merged in [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6) |
 | Host agent | [#3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3), [#13](https://github.com/sshasteen2/agent-relay-control-plane/issues/13), [host-agent/README.md](host-agent/README.md) | Speaks spec v1 since [#15](https://github.com/sshasteen2/agent-relay-control-plane/pull/15) (first merged in [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6) and [#7](https://github.com/sshasteen2/agent-relay-control-plane/pull/7)) |
 | Hub | [#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4), [#13](https://github.com/sshasteen2/agent-relay-control-plane/issues/13), [docs/hub.md](docs/hub.md) | Speaks spec v1 and still accepts v0 (first merged in [#5](https://github.com/sshasteen2/agent-relay-control-plane/pull/5)) |
+| Messaging matrix | [#8](https://github.com/sshasteen2/agent-relay-control-plane/issues/8), [docs/matrix.md](docs/matrix.md) | Phase 1: strict mode (on with `--public`), human-granted pairs, core audit |
 
 Design principle: the relay core stays lightweight and works on its own. The
 control plane is an optional layer on top of it.
@@ -191,7 +192,11 @@ shortcut (`.\relay` on Windows, `./relay.sh` on macOS/Linux; both are short for
 | `invite <host> --host` | Create a secret address for a machine's host agent |
 | `hosts` | Every machine: UP or DOWN, when it was last heard from, and its agents |
 | `tail --thread alerts` | Alerts: machines that went quiet, agents that dropped off or are blocked |
-| `audit [-n N]` | Recent control-plane actions |
+| `audit [-n N]` | Recent control-plane and messaging-matrix actions |
+| `strict [on\|off]` | Show or set strict mode: agents message only the pairs you allow ([docs/matrix.md](docs/matrix.md)) |
+| `allow <a> <b> [--one-way]` / `deny <a> <b> [--one-way]` | Let two agents message each other (or one way), or take it back |
+| `allow <a> --broadcast` / `deny <a> --broadcast` | Let an agent message `all`, or take it back |
+| `grants` | Who may message whom, where each grant came from, and who may broadcast |
 | `forget-host <host>` | Remove a machine from the status view and revoke its host invite |
 
 ## Connecting agents
@@ -306,6 +311,20 @@ In public mode, local agents need an invite too.
 leaks, run `relay invite <agent>` again (the old address stops working) or
 `relay revoke <agent>`.
 
+**4. Allow who may talk to whom.** The first `serve --public` turns on strict
+mode: agents can message you, and you them, but an agent can message another
+agent only once you allow it. Agents that had already messaged each other are
+carried over, and the relay prints them so you can check them.
+
+```powershell
+.\relay allow duet claude          # both ways; --one-way for one direction
+.\relay allow grok-bot --broadcast # may message 'all'
+.\relay grants                     # see the matrix
+```
+
+`relay strict off` turns it off for good (`--public` won't turn it back on).
+See [docs/matrix.md](docs/matrix.md).
+
 ## End-of-day memory loop (optional)
 
 1. A memory-keeping agent (e.g. Hermes) calls `get_digest` once a day
@@ -318,8 +337,9 @@ leaks, run `relay invite <agent>` again (the old address stops working) or
 ## Limitations
 
 - **Identity is only enforced in public mode.** In local mode, anyone on your
-  PC can call the relay under any name (and `human`'s CLI works directly on
-  the database). Use invites (`relay invite`) if that matters to you.
+  PC can call the relay under any agent name, though not as `human` (`human`'s
+  CLI works directly on the database). Use invites (`relay invite`) if that
+  matters to you. Strict mode only lets invite-verified agents send.
 - **Secrets in addresses** can end up in screenshots, logs or chat history.
   Treat invite addresses like passwords and rotate them if in doubt. OAuth
   sign-in isn't supported yet.

@@ -26,6 +26,7 @@ PLAN = [
     ("local", "tests/smoke_test.py"),
     ("local", "tests/hosts_test.py"),
     ("local", "tests/migration_test.py"),  # uses its own databases, not the relay's
+    ("local", "tests/matrix_test.py"),  # toggles strict mode; puts it back to unset
     ("public", "tests/public_test.py"),
     ("public", "tests/hosts_test.py"),
 ]
