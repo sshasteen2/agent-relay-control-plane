@@ -11,9 +11,9 @@ host agents can upgrade one at a time. Each reply mirrors the request's `v`.
 See [v0 is still accepted](#v0-is-still-accepted) below.
 
 The hub records what host agents report, alerts the human, queues
-human-issued commands via the CLI, and delivers them to hosts through
-`host_fetch` and `host_result` (escalations follow in
-[#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21)).
+human-issued commands via the CLI, delivers them through `host_fetch` and
+`host_result`, and surfaces blocked-agent escalations through
+`host_escalate`.
 
 ## Joining as a host
 
@@ -110,6 +110,26 @@ stored outcome.
 ```
 Reply: `{"v": 1, "ok": true, "id": "cmd_01HXYZ...", "outcome": "applied"}`
 
+**`host_escalate`** (v1 only): deliver a blocked agent's escalation card
+(`kind: "question"` for a real dialog, or `kind: "blocked"` for a generic
+blocked card with options from `wake`, `prompt`, `interrupt`, `ignore`) to the
+human's `alerts` thread. Dedupes on `(host, escalation_id)`; the hub records its
+own receive time and treats the host's `ts` as informational. Card limits are
+refused with `bad_request`, never cut, and any unknown option `risk` fails safe
+as `"standing-permission"`. While an escalation is open for a `(host, agent)`
+pair, the heartbeat's "newly blocked" alert is suppressed.
+
+```json
+{"v": 1, "escalation_id": "esc_01HXYZ...", "agent": "reviewer",
+ "kind": "question", "text": "Run the integration test suite (4 min)?",
+ "options": [
+   {"id": "yes", "label": "Yes, run it", "risk": "normal"},
+   {"id": "no", "label": "No, skip", "risk": "normal"}
+ ],
+ "ts": "2026-12-14T18:42:00Z"}
+```
+Reply: `{"v": 1, "ok": true, "escalation_id": "esc_01HXYZ...", "duplicate": false}`
+
 **`list_hosts`**: anyone connected can read the machines and their agents.
 
 **`list_status`**: the unified view, one row per agent, each with a `source`:
@@ -199,6 +219,19 @@ no REST or MCP tool for issuing commands:
   one by id.
 - `relay cancel <cmd_id>`: cancel a queued command (closed as `rejected` with
   reason `cancelled`).
+- `relay escalations [--host H] [--all] [-n N]`: list open escalation cards
+  within `RELAY_ESCALATION_TTL_SECONDS` (or all/closed cards with `--all`).
+- `relay answer <escalation_id> [option] [--host H] [--option ID] [--text ...] [--confirm-standing-permission] [--expires 10m]`:
+  answer an open escalation. Question cards queue tier-4 `agent.answer` (not
+  limited by `tier_ceiling`, still requires `agent.answer` advertised;
+  standing-permission options require `--confirm-standing-permission`). Generic
+  blocked cards map `wake`/`prompt`/`interrupt` to the real `agent.*` command
+  under the normal ceiling and advertised-action checks, or close the card on
+  `ignore`. Answers outlive the escalation's alert TTL; only one answer may be
+  in flight per escalation at a time. Escalations close when their answer is
+  applied, when `ignore` is chosen, when a heartbeat reports the agent in any
+  state other than `blocked`, when a heartbeat no longer lists the agent, or
+  when the host is revoked, forgotten, or re-invited.
 
 Undelivered commands live for at most `RELAY_COMMAND_TTL_SECONDS` (default
 3600); `--expires` may shorten the deadline, never lengthen it. The 15-second
@@ -236,3 +269,4 @@ needs nothing: the v1 hub still accepts v0 host agents.
 | `RELAY_COMMAND_TTL_SECONDS` | 3600 | Maximum lifetime for an undelivered queued command |
 | `RELAY_FETCH_MAX_SECONDS` | 240 | Cap on `host_fetch` long-poll `wait_seconds` (advertised in `host_register`) |
 | `RELAY_COMMAND_RESULT_ALERT_SECONDS` | 600 | Silence after delivery before alerting once about a missing `host_result` |
+| `RELAY_ESCALATION_TTL_SECONDS` | 3600 | How long an open escalation stays in `relay escalations` (answers outlive this TTL) |

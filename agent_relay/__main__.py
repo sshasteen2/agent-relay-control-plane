@@ -21,6 +21,8 @@
   python -m agent_relay command <host> <action> ...   queue a command for a host
   python -m agent_relay commands [id] [--host H] [--open]  list or inspect commands
   python -m agent_relay cancel <cmd_id>               cancel a queued command
+  python -m agent_relay escalations [--host H] [--all]  list open escalation cards
+  python -m agent_relay answer <id> [option] [--host H] [--text T]  answer an escalation
 """
 import argparse
 import json
@@ -146,6 +148,20 @@ def main() -> None:
     s.add_argument("-n", type=int, default=30)
     s = sub.add_parser("cancel")
     s.add_argument("cmd_id")
+    s = sub.add_parser("escalations")
+    s.add_argument("--host")
+    s.add_argument("--all", action="store_true", dest="show_all",
+                   help="include closed escalations and cards past the alert TTL")
+    s.add_argument("-n", type=int, default=30)
+    s = sub.add_parser("answer")
+    s.add_argument("escalation_id")
+    s.add_argument("option_pos", nargs="?", help="chosen option id")
+    s.add_argument("--host", help="host name (needed if escalation_id exists on multiple hosts)")
+    s.add_argument("--option", dest="option_flag", help="chosen option id")
+    s.add_argument("--text", help="free-text answer (or prompt text for generic 'prompt')")
+    s.add_argument("--confirm-standing-permission", action="store_true",
+                   help="confirm an option with standing-permission risk")
+    s.add_argument("--expires", help="shorter expiry for the queued command, e.g. 60s, 10m")
     a = p.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -317,6 +333,56 @@ def main() -> None:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         print(f"Cancelled {cmd['id']} ({cmd['action']} on {cmd['host']}).")
+    elif a.cmd == "escalations":
+        rows = hosts.list_escalations(
+            host=a.host, include_closed=a.show_all,
+            include_expired_ttl=a.show_all, limit=a.n)
+        if not rows:
+            print("No open escalations." if not a.show_all else "No escalations.")
+        for e in rows:
+            if not e["open"]:
+                reason = e["close_reason"] or "invite_changed"
+                status = f"closed({reason})"
+            elif e["in_flight_command_id"]:
+                status = f"in-flight({e['in_flight_command_id']})"
+            else:
+                status = "open"
+            print(f"{e['escalation_id']}  {status:<28} {e['kind']:<8} "
+                  f"{e['host']}/{e['agent']}  {_ago(e['created_at'])}")
+            if e["text"]:
+                print(f"  {e['text']}")
+            opts = e["offered_options"]
+            if opts:
+                parts = []
+                for o in opts:
+                    mark = " [standing-permission]" if o.get("risk") != "normal" else ""
+                    parts.append(f"{o['id']} ({o['label']}{mark})")
+                print("  options: " + ", ".join(parts))
+            if e["kind"] == "blocked" and e["withheld_by_ceiling"]:
+                print(f"  note: options withheld by tier ceiling; raise with: "
+                      f"relay host-ceiling {e['host']} 2")
+    elif a.cmd == "answer":
+        if a.option_pos is not None and a.option_flag is not None:
+            print("Error: pass the option either positionally or with --option, not both.",
+                  file=sys.stderr)
+            sys.exit(1)
+        chosen_option = a.option_flag if a.option_flag is not None else a.option_pos
+        try:
+            expires_in = _parse_duration(a.expires) if a.expires is not None else None
+            res = hosts.answer_escalation(
+                a.escalation_id, host=a.host, option=chosen_option, text=a.text,
+                confirm_standing_permission=a.confirm_standing_permission,
+                expires_in=expires_in)
+        except core.RelayError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        if res["closed"]:
+            print(f"Ignored escalation {res['escalation_id']} "
+                  f"({res['host']}/{res['agent']}); card closed.")
+        else:
+            cmd = res["command"]
+            print(f"Queued {cmd['id']} ({cmd['action']} for {res['host']}/{res['agent']}, "
+                  f"tier {cmd['tier']}, expires {cmd['expires_at']}).")
 
 
 if __name__ == "__main__":

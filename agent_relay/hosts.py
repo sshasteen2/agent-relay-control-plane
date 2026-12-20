@@ -54,6 +54,17 @@ PROMPT_MAX_BYTES = 8192        # 8 KB UTF-8 bytes (spec section 5)
 ESCALATION_ID_MAX_CHARS = 128  # spec section 6
 ANSWER_TEXT_MAX_CHARS = 2000   # spec section 6
 OPTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+ESCALATION_TTL_SECONDS = int(os.environ.get("RELAY_ESCALATION_TTL_SECONDS", "3600"))
+ESCALATION_TEXT_MAX_CHARS = 2000
+ESCALATION_OPTION_LABEL_MAX_CHARS = 80
+ESCALATION_MIN_OPTIONS, ESCALATION_MAX_OPTIONS = 1, 8
+ESCALATION_KINDS = ("question", "blocked")
+GENERIC_BLOCKED_OPTION_ACTIONS = {
+    "wake": "agent.wake",
+    "prompt": "agent.prompt",
+    "interrupt": "agent.interrupt",
+}
+GENERIC_BLOCKED_OPTIONS = ("wake", "prompt", "interrupt", "ignore")
 TIER_CEILING_MIN, TIER_CEILING_MAX = 1, 3
 # Spec section 5: closed action table and authority tiers.
 COMMAND_ACTIONS = {
@@ -373,10 +384,17 @@ def _sweep_host_on_invite_change(con, host: str, reason: str) -> None:
         _alert(con, f"Command {r['id']} ({r['action']} on '{host}') closed as failed: "
                     f"{detail_msg}.")
 
-    con.execute(
-        "UPDATE host_escalations SET closed_at=?, close_reason=? "
-        "WHERE host=? AND closed_at IS NULL",
-        (ts, reason, host))
+    for r in con.execute(
+        "SELECT escalation_id, agent FROM host_escalations "
+        "WHERE host=? AND closed_at IS NULL ORDER BY rowid", (host,)
+    ).fetchall():
+        con.execute(
+            "UPDATE host_escalations SET closed_at=?, close_reason=? "
+            "WHERE host=? AND escalation_id=? AND closed_at IS NULL",
+            (ts, reason, host, r["escalation_id"]))
+        audit(con, "hub", "escalation_closed", tier=1,
+              target=f"{host}/{r['agent']}", result="closed",
+              detail=f"escalation_id={r['escalation_id']} reason={reason}")
 
     if con.execute(
         "UPDATE hosts SET tier_ceiling=NULL WHERE name=? AND tier_ceiling IS NOT NULL",
@@ -520,17 +538,48 @@ def host_heartbeat(host: str, agents: list | None = None, v: int = 0) -> dict:
         ts = now()
         con.execute("UPDATE hosts SET last_seen=?, status='up' WHERE name=?", (ts, host))
 
+        inv = con.execute("SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+        current_hash = inv["token_hash"] if inv else None
+
         before = {r["agent"]: (r["state"], r["since"]) for r in con.execute(
             "SELECT a.agent, a.state, m.since FROM host_agents a LEFT JOIN host_agent_meta m "
             "ON m.host = a.host AND m.agent = a.agent AND m.updated_at = a.updated_at "
             "WHERE a.host=?", (host,))}
         for name, harness, state, _, _ in clean:
             old_state = before.get(name, (None, None))[0]
+            if state != "blocked":
+                for er in con.execute(
+                    "SELECT escalation_id FROM host_escalations "
+                    "WHERE host=? AND agent=? AND closed_at IS NULL",
+                    (host, name)).fetchall():
+                    con.execute(
+                        "UPDATE host_escalations SET closed_at=?, close_reason='agent_unblocked' "
+                        "WHERE host=? AND escalation_id=? AND closed_at IS NULL",
+                        (ts, host, er["escalation_id"]))
+                    audit(con, host, "escalation_closed", tier=1,
+                          target=f"{host}/{name}", result="closed",
+                          detail=f"escalation_id={er['escalation_id']} "
+                                 f"reason=agent_unblocked state={state}")
             if state == "dropped" and old_state != "dropped":
                 _alert(con, f"Agent '{name}' ({harness or 'unknown harness'}) on host "
                             f"'{host}' dropped off.")
             if state == "blocked" and old_state != "blocked":
-                _alert(con, f"Agent '{name}' on host '{host}' is blocked and may need you.")
+                if not _has_open_escalation(con, host, name, current_hash):
+                    _alert(con, f"Agent '{name}' on host '{host}' is blocked and may need you.")
+        for name in before:
+            if name not in seen:
+                for er in con.execute(
+                    "SELECT escalation_id FROM host_escalations "
+                    "WHERE host=? AND agent=? AND closed_at IS NULL",
+                    (host, name)).fetchall():
+                    con.execute(
+                        "UPDATE host_escalations SET closed_at=?, close_reason='agent_gone' "
+                        "WHERE host=? AND escalation_id=? AND closed_at IS NULL",
+                        (ts, host, er["escalation_id"]))
+                    audit(con, host, "escalation_closed", tier=1,
+                          target=f"{host}/{name}", result="closed",
+                          detail=f"escalation_id={er['escalation_id']} "
+                                 "reason=agent_gone")
         con.execute("DELETE FROM host_agents WHERE host=?", (host,))
         con.executemany("INSERT INTO host_agents VALUES (?,?,?,?,?,?)",
                         [(host, n, h, s, d, ts) for n, h, s, d, _ in clean])
@@ -787,59 +836,107 @@ def queue_command(
         exp_dt = max_exp_dt
     exp_str = exp_dt.isoformat(timespec="seconds")
 
-    cmd_id = _new_command_id()
     with _con() as con:
         con.execute("BEGIN IMMEDIATE")
-        host_row = con.execute(
-            "SELECT name, actions, tier_ceiling, last_fetch_at FROM hosts WHERE name=?",
-            (host,)).fetchone()
-        if host_row is None:
-            raise HostError("unknown_host", f"Host '{host}' is not registered.")
-        is_host = con.execute(
-            "SELECT 1 FROM host_invites WHERE name=?", (host,)).fetchone()
-        inv = con.execute(
-            "SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
-        if not is_host or inv is None:
-            raise HostError("unauthorized",
-                            f"Host '{host}' has no active host invite.", 403)
-        invite_hash = inv["token_hash"]
+        return _enqueue_command_in_tx(
+            con, host, action, clean_args, tier=tier, target_agent=target_agent,
+            esc_id=esc_id, issued_by=issued_by, issued_at=issued_at, exp_str=exp_str)
 
-        advertised = _json_list(host_row["actions"]) or []
-        if action not in advertised:
-            raise HostError("unsupported_action",
-                            f"Host '{host}' does not advertise action '{action}'.")
 
-        ceiling = (host_row["tier_ceiling"] if host_row["tier_ceiling"] is not None
-                   else DEFAULT_TIER_CEILING)
-        if tier != 4 and tier > ceiling:
-            raise HostError(
-                "unauthorized",
-                f"Action '{action}' requires tier {tier}, but host '{host}' has tier "
-                f"ceiling {ceiling}. Raise it with: relay host-ceiling {host} {tier}",
-                403)
+def _compute_command_expiry(expires_in: int | float | None = None,
+                            expires_at: str | None = None) -> tuple[str, str]:
+    """Compute (issued_at, expires_at) UTC ISO-8601 strings, capped by COMMAND_TTL_SECONDS."""
+    if expires_in is not None and expires_at is not None:
+        raise HostError("bad_request", "Pass either expires_in or expires_at, not both.")
+    issued_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    issued_at = issued_dt.isoformat(timespec="seconds")
+    max_exp_dt = issued_dt + timedelta(seconds=COMMAND_TTL_SECONDS)
+    if expires_in is not None:
+        if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)) or expires_in <= 0:
+            raise HostError("bad_request", "expires_in must be a positive number of seconds.")
+        exp_dt = min(issued_dt + timedelta(seconds=expires_in), max_exp_dt)
+    elif expires_at is not None:
+        try:
+            req_dt = datetime.fromisoformat(expires_at)
+        except (TypeError, ValueError):
+            raise HostError("bad_request", f"Invalid expires_at timestamp: {expires_at!r}.")
+        if req_dt.tzinfo is None:
+            raise HostError("bad_request", "expires_at must include a timezone offset.")
+        req_dt = req_dt.astimezone(timezone.utc).replace(microsecond=0)
+        if req_dt <= issued_dt:
+            raise HostError("bad_request", "expires_at must be in the future.")
+        exp_dt = min(req_dt, max_exp_dt)
+    else:
+        exp_dt = max_exp_dt
+    return issued_at, exp_dt.isoformat(timespec="seconds")
 
-        queued_count = con.execute(
-            "SELECT COUNT(*) FROM host_commands WHERE host=? AND state='queued'",
-            (host,)).fetchone()[0]
-        if queued_count >= MAX_QUEUED_COMMANDS_PER_HOST:
-            raise HostError(
-                "rate_limited",
-                f"Host '{host}' already has {MAX_QUEUED_COMMANDS_PER_HOST} queued commands "
-                f"(the per-host limit); wait for delivery or cancel queued commands.",
-                429)
 
-        con.execute(
-            """INSERT INTO host_commands (
-                   id, host, invite_hash, agent, action, tier, args,
-                   issued_by, issued_at, expires_at, state, escalation_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?, 'queued', ?)""",
-            (cmd_id, host, invite_hash, target_agent, action, tier,
-             json.dumps(clean_args), issued_by, issued_at, exp_str, esc_id))
-        target = f"{host}/{target_agent}" if target_agent else host
-        audit(con, issued_by, "command_queued", tier=tier, target=target,
-              result="queued",
-              detail=f"id={cmd_id} action={action} expires_at={exp_str}")
-        row = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
+def _enqueue_command_in_tx(
+    con,
+    host: str,
+    action: str,
+    clean_args: dict,
+    *,
+    tier: int,
+    target_agent: str | None,
+    esc_id: str | None,
+    issued_by: str,
+    issued_at: str,
+    exp_str: str,
+) -> dict:
+    """Validate host state, ceiling, advertised actions, and queue cap inside an
+    open BEGIN IMMEDIATE transaction, insert the command, and audit it."""
+    cmd_id = _new_command_id()
+    host_row = con.execute(
+        "SELECT name, actions, tier_ceiling, last_fetch_at FROM hosts WHERE name=?",
+        (host,)).fetchone()
+    if host_row is None:
+        raise HostError("unknown_host", f"Host '{host}' is not registered.")
+    is_host = con.execute(
+        "SELECT 1 FROM host_invites WHERE name=?", (host,)).fetchone()
+    inv = con.execute(
+        "SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+    if not is_host or inv is None:
+        raise HostError("unauthorized",
+                        f"Host '{host}' has no active host invite.", 403)
+    invite_hash = inv["token_hash"]
+
+    advertised = _json_list(host_row["actions"]) or []
+    if action not in advertised:
+        raise HostError("unsupported_action",
+                        f"Host '{host}' does not advertise action '{action}'.")
+
+    ceiling = (host_row["tier_ceiling"] if host_row["tier_ceiling"] is not None
+               else DEFAULT_TIER_CEILING)
+    if tier != 4 and tier > ceiling:
+        raise HostError(
+            "unauthorized",
+            f"Action '{action}' requires tier {tier}, but host '{host}' has tier "
+            f"ceiling {ceiling}. Raise it with: relay host-ceiling {host} {tier}",
+            403)
+
+    queued_count = con.execute(
+        "SELECT COUNT(*) FROM host_commands WHERE host=? AND state='queued'",
+        (host,)).fetchone()[0]
+    if queued_count >= MAX_QUEUED_COMMANDS_PER_HOST:
+        raise HostError(
+            "rate_limited",
+            f"Host '{host}' already has {MAX_QUEUED_COMMANDS_PER_HOST} queued commands "
+            f"(the per-host limit); wait for delivery or cancel queued commands.",
+            429)
+
+    con.execute(
+        """INSERT INTO host_commands (
+               id, host, invite_hash, agent, action, tier, args,
+               issued_by, issued_at, expires_at, state, escalation_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?, 'queued', ?)""",
+        (cmd_id, host, invite_hash, target_agent, action, tier,
+         json.dumps(clean_args), issued_by, issued_at, exp_str, esc_id))
+    target = f"{host}/{target_agent}" if target_agent else host
+    audit(con, issued_by, "command_queued", tier=tier, target=target,
+          result="queued",
+          detail=f"id={cmd_id} action={action} expires_at={exp_str}")
+    row = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
     return _cmd_row(row)
 
 
@@ -1208,6 +1305,20 @@ def host_result(host: str, id: str = "", outcome: str = "", reason: str = "",
             parts.append(f"detail={clean_detail[:200]}")
         audit(con, host, "command_result", tier=row["tier"], target=target,
               result=outcome, detail=" ".join(parts))
+        if outcome == "applied" and row["escalation_id"]:
+            esc_row = con.execute(
+                "SELECT agent, closed_at FROM host_escalations "
+                "WHERE host=? AND escalation_id=?",
+                (host, row["escalation_id"])).fetchone()
+            if esc_row is not None and esc_row["closed_at"] is None:
+                con.execute(
+                    "UPDATE host_escalations SET closed_at=?, close_reason='answered' "
+                    "WHERE host=? AND escalation_id=? AND closed_at IS NULL",
+                    (ts, host, row["escalation_id"]))
+                audit(con, host, "escalation_closed", tier=row["tier"],
+                      target=f"{host}/{esc_row['agent']}", result="closed",
+                      detail=f"escalation_id={row['escalation_id']} "
+                             f"reason=answered command_id={id}")
     return {"v": 1, "ok": True, "id": id, "outcome": outcome}
 
 
@@ -1243,6 +1354,478 @@ def check_overdue_commands(now_ts: str | None = None) -> list[str]:
                             f"delivered at {r['delivered_at']} and has no result yet.")
                 alerted.append(r["id"])
     return alerted
+
+# ---------------------------------------------------------------- escalations
+# Host escalations and human answers (spec sections 3, 6, 8, 9).
+# host_escalate is exposed over REST and MCP; listing and answering are
+# human-only through the relay CLI.
+
+def _has_open_escalation(con, host: str, agent: str, current_hash: str | None) -> bool:
+    """True when an open escalation bound to the host's current invite exists."""
+    if not current_hash:
+        return False
+    return con.execute(
+        "SELECT 1 FROM host_escalations "
+        "WHERE host=? AND agent=? AND closed_at IS NULL AND invite_hash=? LIMIT 1",
+        (host, agent, current_hash)).fetchone() is not None
+
+
+def _effective_blocked_options(options: list[dict], advertised: list[str],
+                               ceiling: int) -> tuple[list[dict], bool]:
+    """For generic blocked cards (spec section 6), keep only options whose
+    mapped action is advertised and allowed by tier_ceiling, plus 'ignore'."""
+    adv = set(advertised)
+    offered = []
+    withheld_by_ceiling = False
+    for opt in options:
+        if opt["id"] == "ignore":
+            offered.append(opt)
+            continue
+        action = GENERIC_BLOCKED_OPTION_ACTIONS.get(opt["id"])
+        if not action:
+            continue
+        if COMMAND_ACTIONS[action] > ceiling:
+            withheld_by_ceiling = True
+        elif action in adv:
+            offered.append(opt)
+    if not any(o["id"] == "ignore" for o in offered):
+        offered.append({"id": "ignore", "label": "Ignore", "risk": "normal"})
+    return offered, withheld_by_ceiling
+
+
+def _format_escalation_card(host: str, escalation_id: str, agent: str,
+                            kind: str, text: str, options: list[dict],
+                            advertised: list[str], ceiling: int) -> str:
+    """Format an escalation card for the human's 'alerts' thread."""
+    if kind == "blocked":
+        offered, withheld = _effective_blocked_options(options, advertised, ceiling)
+        header = f"Escalation {escalation_id} from '{host}/{agent}' (blocked)"
+        header += f": {text}" if text else "."
+    else:
+        offered, withheld = options, False
+        header = f"Escalation {escalation_id} from '{host}/{agent}': {text}"
+
+    lines = [header, "Options:"]
+    for opt in offered:
+        mark = " [standing-permission]" if opt.get("risk") != "normal" else ""
+        lines.append(f"  {opt['id']}: {opt['label']}{mark}")
+    if kind == "blocked" and withheld:
+        lines.append(
+            f"Note: options were withheld by tier ceiling {ceiling} "
+            f"({TIERS[ceiling]}). Raise with: relay host-ceiling {host} 2")
+    if kind == "question":
+        lines.append(f"Answer with: relay answer {escalation_id} <option> (or --text ...)")
+    else:
+        lines.append(f"Answer with: relay answer {escalation_id} <option>")
+    return "\n".join(lines)
+
+
+def _validate_escalation_options(kind: str, options) -> list[dict]:
+    """Validate card options against spec section 6 (refuse, never cut)."""
+    if not isinstance(options, list) or not (
+            ESCALATION_MIN_OPTIONS <= len(options) <= ESCALATION_MAX_OPTIONS):
+        raise HostError(
+            "bad_request",
+            f"options must be a list of {ESCALATION_MIN_OPTIONS} to "
+            f"{ESCALATION_MAX_OPTIONS} entries.")
+    clean = []
+    seen_ids: set[str] = set()
+    for opt in options:
+        if not isinstance(opt, dict):
+            raise HostError("bad_request", "Each option must be an object.")
+        oid = opt.get("id")
+        if not isinstance(oid, str) or not OPTION_ID_RE.match(oid):
+            raise HostError("bad_request",
+                            "option id must be 1-64 characters matching [a-z0-9_-].")
+        if oid in seen_ids:
+            raise HostError("bad_request",
+                            f"Duplicate option id {oid!r} within one escalation card.")
+        seen_ids.add(oid)
+        if kind == "blocked" and oid not in GENERIC_BLOCKED_OPTIONS:
+            raise HostError(
+                "bad_request",
+                f"Generic blocked card option id must be one of {GENERIC_BLOCKED_OPTIONS}, "
+                f"got {oid!r}.")
+        label = opt.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise HostError("bad_request",
+                            f"option {oid!r} requires a non-empty string 'label'.")
+        if len(label) > ESCALATION_OPTION_LABEL_MAX_CHARS:
+            raise HostError(
+                "bad_request",
+                f"option {oid!r} label may be at most "
+                f"{ESCALATION_OPTION_LABEL_MAX_CHARS} characters.")
+        # Spec section 6: any unknown risk value fails safe as standing-permission.
+        if "risk" not in opt:
+            risk = "normal"
+        elif opt["risk"] == "normal":
+            risk = "normal"
+        else:
+            risk = "standing-permission"
+        clean.append({"id": oid, "label": label, "risk": risk})
+    return clean
+
+
+def host_escalate(
+    host: str,
+    escalation_id: str = "",
+    agent: str = "",
+    kind: str = "",
+    text: str = "",
+    options: list | None = None,
+    ts: str | None = None,
+    v: int = 0,
+) -> dict:
+    """Host agent call (v1 only): deliver a blocked agent's escalation card to
+    the human. Dedupes on (host, escalation_id). Records the hub's own receive
+    time; the host's ts is informational."""
+    if not is_host_invite(host):
+        raise HostError("unauthorized",
+                        f"'{host}' has an agent invite, not a host invite. The human "
+                        f"creates host invites with: relay invite {host} --host", 403)
+    _check_v1_only(v, "host_escalate")
+    if not isinstance(escalation_id, str) or not escalation_id.strip():
+        raise HostError("bad_request",
+                        "host_escalate requires a non-empty string 'escalation_id'.")
+    if len(escalation_id) > ESCALATION_ID_MAX_CHARS:
+        raise HostError("bad_request",
+                        f"escalation_id may be at most {ESCALATION_ID_MAX_CHARS} characters.")
+    if not isinstance(agent, str) or not agent.strip():
+        raise HostError("bad_request",
+                        "host_escalate requires a non-empty string 'agent'.")
+    if len(agent) > 80:
+        raise HostError("bad_request", "agent name may be at most 80 characters.")
+    if not isinstance(kind, str) or kind not in ESCALATION_KINDS:
+        raise HostError("bad_request",
+                        f"kind must be one of {ESCALATION_KINDS}, got {kind!r}.")
+    if not isinstance(text, str):
+        raise HostError("bad_request", "text must be a string.")
+    if kind == "question" and not text.strip():
+        raise HostError("bad_request", "question escalation requires non-empty 'text'.")
+    if len(text) > ESCALATION_TEXT_MAX_CHARS:
+        raise HostError("bad_request",
+                        f"text may be at most {ESCALATION_TEXT_MAX_CHARS} characters.")
+    if ts is not None and not isinstance(ts, str):
+        raise HostError("bad_request", "ts must be a string when provided.")
+    clean_options = _validate_escalation_options(kind, options)
+
+    with _con() as con:
+        con.execute("BEGIN IMMEDIATE")
+        host_row = con.execute(
+            "SELECT name, actions, tier_ceiling FROM hosts WHERE name=?",
+            (host,)).fetchone()
+        if host_row is None:
+            raise HostError("unknown_host",
+                            f"Host '{host}' is not registered. Call host_register first.")
+        inv = con.execute(
+            "SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+        if inv is None:
+            raise HostError("unauthorized",
+                            f"Host '{host}' has no active host invite.", 401)
+        invite_hash = inv["token_hash"]
+
+        existing = con.execute(
+            "SELECT 1 FROM host_escalations WHERE host=? AND escalation_id=?",
+            (host, escalation_id)).fetchone()
+        if existing is not None:
+            return {"v": 1, "ok": True, "escalation_id": escalation_id, "duplicate": True}
+
+        created_at = now()
+        con.execute(
+            """INSERT INTO host_escalations (
+                   host, escalation_id, invite_hash, agent, kind, text,
+                   options, ts, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (host, escalation_id, invite_hash, agent, kind, text,
+             json.dumps(clean_options), ts, created_at))
+        advertised = _json_list(host_row["actions"]) or []
+        ceiling = (host_row["tier_ceiling"] if host_row["tier_ceiling"] is not None
+                   else DEFAULT_TIER_CEILING)
+        card = _format_escalation_card(
+            host, escalation_id, agent, kind, text, clean_options, advertised, ceiling)
+        _alert(con, card)
+        audit(con, host, "host_escalate", tier=1, target=f"{host}/{agent}",
+              result="ok",
+              detail=f"escalation_id={escalation_id} kind={kind} options={len(clean_options)}")
+    return {"v": 1, "ok": True, "escalation_id": escalation_id, "duplicate": False}
+
+
+def _esc_row(con, row, current_hashes: dict[str, str | None],
+             host_meta: dict[str, tuple[list[str], int]]) -> dict:
+    d = dict(row)
+    d["options"] = json.loads(d["options"]) if d.get("options") else []
+    cur_hash = current_hashes.get(d["host"])
+    d["open"] = d["closed_at"] is None and cur_hash is not None and d["invite_hash"] == cur_hash
+    in_flight = con.execute(
+        "SELECT id FROM host_commands "
+        "WHERE host=? AND escalation_id=? AND state IN ('queued', 'delivered') LIMIT 1",
+        (d["host"], d["escalation_id"])).fetchone()
+    d["in_flight_command_id"] = in_flight["id"] if in_flight else None
+    if d["kind"] == "blocked":
+        advertised, ceiling = host_meta.get(d["host"], ([], DEFAULT_TIER_CEILING))
+        offered, withheld = _effective_blocked_options(d["options"], advertised, ceiling)
+        d["offered_options"] = offered
+        d["withheld_by_ceiling"] = withheld
+    else:
+        d["offered_options"] = d["options"]
+        d["withheld_by_ceiling"] = False
+    return d
+
+
+def list_escalations(
+    host: str | None = None,
+    *,
+    include_closed: bool = False,
+    include_expired_ttl: bool = False,
+    limit: int = 50,
+    now_ts: str | None = None,
+) -> list[dict]:
+    """Human CLI: list escalations. By default returns open escalations within
+    RELAY_ESCALATION_TTL_SECONDS; answers still outlive that TTL (spec section 6).
+    Does zero writes."""
+    now_dt = _parse(now_ts) if now_ts else datetime.now(timezone.utc)
+    cutoff = (now_dt - timedelta(seconds=ESCALATION_TTL_SECONDS)).isoformat(
+        timespec="seconds")
+    lim = max(1, min(limit, 1000))
+    clauses, params = [], []
+    if host is not None:
+        clauses.append("host=?")
+        params.append(host)
+    if not include_closed:
+        clauses.append("closed_at IS NULL")
+        if not include_expired_ttl:
+            clauses.append("created_at > ?")
+            params.append(cutoff)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with _con() as con:
+        rows = con.execute(
+            f"SELECT * FROM host_escalations {where} ORDER BY rowid DESC LIMIT ?",
+            [*params, lim]).fetchall()
+        current_hashes = {
+            r["agent"]: r["token_hash"]
+            for r in con.execute("SELECT agent, token_hash FROM invites").fetchall()
+        }
+        host_meta = {
+            r["name"]: (
+                _json_list(r["actions"]) or [],
+                r["tier_ceiling"] if r["tier_ceiling"] is not None else DEFAULT_TIER_CEILING,
+            )
+            for r in con.execute("SELECT name, actions, tier_ceiling FROM hosts").fetchall()
+        }
+        out = [_esc_row(con, r, current_hashes, host_meta) for r in reversed(rows)]
+    if not include_closed:
+        out = [e for e in out if e["open"]]
+    return out
+
+
+def answer_escalation(
+    escalation_id: str,
+    *,
+    host: str | None = None,
+    option: str | None = None,
+    text: str | None = None,
+    confirm_standing_permission: bool = False,
+    issued_by: str = HUMAN,
+    expires_in: int | float | None = None,
+) -> dict:
+    """Human only: answer an open escalation (spec section 6).
+
+    - Question cards queue a tier-4 agent.answer command (not gated by tier_ceiling,
+      still requires agent.answer advertised). Standing-permission options require
+      confirm_standing_permission=True.
+    - Generic blocked cards map wake/prompt/interrupt to the real agent.* command
+      (with the usual tier_ceiling and advertised-action checks), or close the
+      card on ignore without queuing a command.
+    - Answers outlive the escalation's alert TTL. Only one answer may be in flight
+      per escalation at a time; another is allowed after the first fails or expires.
+    """
+    if issued_by != HUMAN:
+        raise HostError("unauthorized", "Only the human may answer escalations.", 403)
+    if not isinstance(escalation_id, str) or not escalation_id.strip():
+        raise HostError("bad_request", "escalation_id must be a non-empty string.")
+    if option is None and text is None:
+        raise HostError("bad_request",
+                        "Pass an option or --text to answer an escalation.")
+    if option is not None:
+        if not isinstance(option, str) or not OPTION_ID_RE.match(option):
+            raise HostError("bad_request",
+                            "option must be 1-64 characters matching [a-z0-9_-].")
+    if text is not None:
+        if not isinstance(text, str) or len(text) == 0:
+            raise HostError("bad_request", "text must be a non-empty string.")
+        if len(text) > ANSWER_TEXT_MAX_CHARS:
+            raise HostError("bad_request",
+                            f"answer text may be at most {ANSWER_TEXT_MAX_CHARS} characters.")
+
+    issued_at, exp_str = _compute_command_expiry(expires_in=expires_in)
+    with _con() as con:
+        con.execute("BEGIN IMMEDIATE")
+        if host is not None:
+            row = con.execute(
+                "SELECT * FROM host_escalations WHERE host=? AND escalation_id=?",
+                (host, escalation_id)).fetchone()
+            if row is None:
+                raise HostError("bad_request",
+                                f"Unknown escalation '{escalation_id}' on host '{host}'.")
+        else:
+            matches = con.execute(
+                "SELECT * FROM host_escalations WHERE escalation_id=? ORDER BY host",
+                (escalation_id,)).fetchall()
+            if not matches:
+                raise HostError("bad_request", f"Unknown escalation '{escalation_id}'.")
+            if len(matches) > 1:
+                names = ", ".join(r["host"] for r in matches)
+                raise HostError(
+                    "bad_request",
+                    f"Escalation '{escalation_id}' exists on multiple hosts ({names}); "
+                    "pass --host.")
+            row = matches[0]
+
+        resolved_host = row["host"]
+        agent = row["agent"]
+        if row["closed_at"] is not None:
+            raise HostError(
+                "stale_escalation",
+                f"Escalation '{escalation_id}' on host '{resolved_host}' is already "
+                f"closed ({row['close_reason']}).")
+        inv = con.execute(
+            "SELECT token_hash FROM invites WHERE agent=?", (resolved_host,)).fetchone()
+        if inv is None or inv["token_hash"] != row["invite_hash"]:
+            raise HostError(
+                "stale_escalation",
+                f"Escalation '{escalation_id}' on host '{resolved_host}' belongs to an "
+                "old invite and is closed.")
+
+        # Expire any already-overdue queued answer for this escalation so the
+        # human can immediately send a new answer without waiting for the watchdog.
+        ts = now()
+        for due in con.execute(
+            "SELECT id, action, tier, agent, expires_at FROM host_commands "
+            "WHERE host=? AND escalation_id=? AND state='queued' AND expires_at <= ?",
+            (resolved_host, escalation_id, ts)).fetchall():
+            if con.execute(
+                "UPDATE host_commands SET state='closed', completed_at=?, "
+                "outcome='expired', reason='expired' WHERE id=? AND state='queued'",
+                (ts, due["id"])).rowcount:
+                target = f"{resolved_host}/{due['agent']}" if due["agent"] else resolved_host
+                audit(con, "hub", "command_expired", tier=due["tier"], target=target,
+                      result="expired",
+                      detail=f"id={due['id']} action={due['action']} "
+                             f"expires_at={due['expires_at']}")
+                _alert(con, f"Command {due['id']} ({due['action']} on '{resolved_host}') "
+                            f"expired at {due['expires_at']} before the host fetched it.")
+
+        in_flight = con.execute(
+            "SELECT id, state FROM host_commands "
+            "WHERE host=? AND escalation_id=? AND state IN ('queued', 'delivered') LIMIT 1",
+            (resolved_host, escalation_id)).fetchone()
+        if in_flight is not None:
+            raise HostError(
+                "bad_request",
+                f"Escalation '{escalation_id}' already has an answer in flight "
+                f"({in_flight['id']}, {in_flight['state']}). Wait for it to fail or "
+                "expire before answering again.")
+
+        options = json.loads(row["options"]) if row["options"] else []
+        kind = row["kind"]
+
+        if kind == "question":
+            if option is not None:
+                matched = next((o for o in options if o["id"] == option), None)
+                if matched is None:
+                    valid = ", ".join(o["id"] for o in options)
+                    raise HostError(
+                        "bad_request",
+                        f"Option {option!r} is not on escalation '{escalation_id}'. "
+                        f"Valid options: {valid}.")
+                if matched.get("risk") != "normal" and not confirm_standing_permission:
+                    raise HostError(
+                        "bad_request",
+                        f"Option {option!r} grants standing permission; re-run with "
+                        "--confirm-standing-permission to confirm.")
+            ans_args: dict = {"escalation_id": escalation_id}
+            if option is not None:
+                ans_args["option"] = option
+            if text is not None:
+                ans_args["text"] = text
+            clean_args, _, _ = _validate_command_args("agent.answer", ans_args)
+            cmd = _enqueue_command_in_tx(
+                con, resolved_host, "agent.answer", clean_args,
+                tier=COMMAND_ACTIONS["agent.answer"], target_agent=agent,
+                esc_id=escalation_id, issued_by=issued_by,
+                issued_at=issued_at, exp_str=exp_str)
+            con.execute(
+                "UPDATE host_escalations SET answered_by=?, answer_command_id=? "
+                "WHERE host=? AND escalation_id=?",
+                (issued_by, cmd["id"], resolved_host, escalation_id))
+            audit(con, issued_by, "escalation_answered", tier=4,
+                  target=f"{resolved_host}/{agent}", result="queued",
+                  detail=f"escalation_id={escalation_id} command_id={cmd['id']}"
+                         + (f" option={option}" if option else ""))
+            return {
+                "escalation_id": escalation_id, "host": resolved_host,
+                "agent": agent, "action": "agent.answer",
+                "closed": False, "command": cmd,
+            }
+
+        # kind == "blocked" (generic blocked card)
+        if option is None:
+            raise HostError(
+                "bad_request",
+                "Generic blocked escalation requires an option "
+                "(wake, prompt, interrupt, or ignore).")
+        if option == "ignore":
+            if text is not None:
+                raise HostError("bad_request", "Option 'ignore' does not take --text.")
+            con.execute(
+                "UPDATE host_escalations SET closed_at=?, close_reason='ignored', "
+                "answered_by=? WHERE host=? AND escalation_id=? AND closed_at IS NULL",
+                (ts, issued_by, resolved_host, escalation_id))
+            audit(con, issued_by, "escalation_closed", tier=1,
+                  target=f"{resolved_host}/{agent}", result="ignored",
+                  detail=f"escalation_id={escalation_id} reason=ignored")
+            return {
+                "escalation_id": escalation_id, "host": resolved_host,
+                "agent": agent, "action": "ignore",
+                "closed": True, "command": None,
+            }
+        matched = next((o for o in options if o["id"] == option), None)
+        if matched is None or option not in GENERIC_BLOCKED_OPTION_ACTIONS:
+            valid = ", ".join(o["id"] for o in options)
+            raise HostError(
+                "bad_request",
+                f"Option {option!r} is not on escalation '{escalation_id}'. "
+                f"Valid options: {valid}.")
+        action = GENERIC_BLOCKED_OPTION_ACTIONS[option]
+        if action == "agent.prompt":
+            if text is None:
+                raise HostError(
+                    "bad_request",
+                    "Answering a generic blocked escalation with 'prompt' requires --text.")
+            raw_args = {"agent": agent, "text": text}
+        else:
+            if text is not None:
+                raise HostError("bad_request", f"Option {option!r} does not take --text.")
+            raw_args = {"agent": agent}
+        clean_args, _, _ = _validate_command_args(action, raw_args)
+        tier = COMMAND_ACTIONS[action]
+        cmd = _enqueue_command_in_tx(
+            con, resolved_host, action, clean_args,
+            tier=tier, target_agent=agent, esc_id=escalation_id,
+            issued_by=issued_by, issued_at=issued_at, exp_str=exp_str)
+        con.execute(
+            "UPDATE host_escalations SET answered_by=?, answer_command_id=? "
+            "WHERE host=? AND escalation_id=?",
+            (issued_by, cmd["id"], resolved_host, escalation_id))
+        audit(con, issued_by, "escalation_answered", tier=tier,
+              target=f"{resolved_host}/{agent}", result="queued",
+              detail=f"escalation_id={escalation_id} option={option} command_id={cmd['id']}")
+        return {
+            "escalation_id": escalation_id, "host": resolved_host,
+            "agent": agent, "action": action,
+            "closed": False, "command": cmd,
+        }
+
 
 def forget_host(host: str) -> bool:
     """Human only: remove a host from the status view and cut it off. Its host
