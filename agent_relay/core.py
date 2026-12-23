@@ -538,7 +538,7 @@ def send_message(agent: str, to: str, body: str, thread: str = "general",
     return {"sent": cur.lastrowid, "thread": thread, "to": recipients}
 
 
-_FOR_ME = ("(recipients='all' OR ','||recipients||',' LIKE '%,'||:me||',%') "
+_FOR_ME = ("(recipients='all' OR instr(','||recipients||',', ','||:me||',') > 0) "
            "AND sender != :me")
 
 
