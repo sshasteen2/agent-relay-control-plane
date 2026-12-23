@@ -123,13 +123,21 @@ func TestLoadConfigFileEncodings(t *testing.T) {
 	}
 
 	// Any other unusable secret fails at load too, naming the character
-	// rather than the secret (UTF-16 bytes without their marker here).
+	// rather than the secret. UTF-16 bytes without their marker are one;
+	// a printable secret with one control character is the other, and it
+	// is the one the no-echo check can catch: a leak would contain
+	// "tok-123", which "t\x00o\x00k" never spells.
 	write(path, withBOM(cfgBytes))
 	write(secret, []byte("t\x00o\x00k"))
 	if err := loadErr(); err == nil || !strings.Contains(err.Error(), "non-ASCII or control") {
 		t.Fatalf("a secret with control characters should fail at load, got %v", err)
 	}
-	if err := loadErr(); err != nil && strings.Contains(err.Error(), "tok") {
+	write(secret, []byte("tok-123\x01"))
+	err = loadErr()
+	if err == nil || !strings.Contains(err.Error(), "non-ASCII or control") {
+		t.Fatalf("a printable secret with a control character should fail at load, got %v", err)
+	}
+	if strings.Contains(err.Error(), "tok-123") {
 		t.Fatalf("the error should not echo the secret: %v", err)
 	}
 
@@ -149,5 +157,43 @@ func TestLoadConfigFileEncodings(t *testing.T) {
 	t.Setenv("RELAY_HOST_SECRET", "tok\u00e9")
 	if err := loadErr(); err == nil || !strings.Contains(err.Error(), "non-ASCII or control") {
 		t.Fatalf("a non-ASCII env secret should fail at load, got %v", err)
+	}
+}
+
+func TestLoadConfigRefusesPlaceholder(t *testing.T) {
+	home := t.TempDir()
+	secret := filepath.Join(home, "secret")
+	path := filepath.Join(home, "cfg.json")
+	cfgBytes, err := json.Marshal(map[string]string{"hub_url": "http://hub:8765", "secret_file": secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The literal, not the constant: this pins the string the installers
+	// actually write, as a human who never edited the file would have it.
+	if err := os.WriteFile(secret, []byte("paste-the-host-invite-secret-here\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadConfig(path)
+	if err == nil || !strings.Contains(err.Error(), "installer's placeholder") {
+		t.Fatalf("the unreplaced placeholder should fail at load, got %v", err)
+	}
+	t.Setenv("RELAY_HOST_SECRET", "paste-the-host-invite-secret-here")
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "installer's placeholder") {
+		t.Fatalf("the placeholder via env should fail at load too, got %v", err)
+	}
+	t.Setenv("RELAY_HOST_SECRET", "")
+	// Both installers must keep writing exactly this string, or the check
+	// above stops matching what a human actually finds in the file.
+	for _, inst := range []string{"install.sh", "install.ps1"} {
+		src, err := os.ReadFile(inst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(src), "paste-the-host-invite-secret-here") {
+			t.Fatalf("%s no longer writes the placeholder LoadConfig refuses", inst)
+		}
 	}
 }

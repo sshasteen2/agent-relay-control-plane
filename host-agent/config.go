@@ -147,16 +147,26 @@ func readSecretFile(path string) (string, error) {
 	return s, nil
 }
 
+// installerPlaceholder is what install.sh and install.ps1 write into the
+// secret file for the human to replace. It is printable ASCII, so only a
+// check for the exact value catches a human who never did; the tests pin
+// the string in both installers so this cannot go stale.
+const installerPlaceholder = "paste-the-host-invite-secret-here"
+
 // cleanSecret trims whitespace and a leading U+FEFF (the same marker, when
-// it arrives through $(cat file) in an env var) and refuses anything but
-// printable ASCII. Invite secrets are URL-safe base64, so a real one never
-// trips this; a file saved in another encoding does, and fails here with
-// the cause instead of leaving as a bad token — the hub would answer 401
-// (exit 77, "re-invite this host"), or an invalid header would keep the
-// register loop retrying as if the hub were down.
+// it arrives through $(cat file) in an env var), refuses the installer's
+// placeholder, and refuses anything but printable ASCII. Invite secrets
+// are URL-safe base64, so a real one never trips this; a file saved in
+// another encoding does, and fails here with the cause instead of leaving
+// as a bad token — the hub would answer 401 (exit 77, "re-invite this
+// host"), or an invalid header would keep the register loop retrying as
+// if the hub were down.
 func cleanSecret(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
+	if s == installerPlaceholder {
+		return "", fmt.Errorf("secret is still the installer's placeholder; paste the host invite from the hub (relay invite <host> --host)")
+	}
 	for _, r := range s {
 		if r < 0x21 || r > 0x7E {
 			return "", fmt.Errorf("secret has a non-ASCII or control character %q; save it as UTF-8", r)

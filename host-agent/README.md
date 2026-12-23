@@ -83,8 +83,9 @@ The config and the secret file are read as UTF-8. A leading UTF-8 BOM
 (what PowerShell 5.1's `Set-Content -Encoding UTF8` writes) is ignored.
 UTF-16 (PowerShell 5.1's `>` redirection and `Out-File` default) is
 refused at startup with a message saying so — as is a secret containing
-anything but printable ASCII — so a file saved in the wrong encoding
-fails at load instead of as a rejected invite (exit 77).
+anything but printable ASCII, or the installer's placeholder left in the
+secret file — so a file saved in the wrong encoding fails at load instead
+of as a rejected invite (exit 77).
 
 ## What it reports
 
