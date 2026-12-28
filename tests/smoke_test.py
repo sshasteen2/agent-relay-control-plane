@@ -114,6 +114,16 @@ async def main():
         check("digest has the lesson",
               any(e["summary"] == f"Test lesson {RUN}" for e in d["events"]), d)
 
+        # Nobody speaks as the human over MCP or REST; the human uses the CLI.
+        r = data(await call_a("send_message", agent="human", to=A, body="spoof"))
+        check("MCP: can't send as 'human'", "error" in r and "reserved" in r["error"], r)
+        r = rest("send_message", agent="human", to=A, body="spoof")
+        check("REST: can't send as 'human'", "error" in r and "reserved" in r["error"], r)
+        r = rest("read_messages", agent="human")
+        check("REST: can't read as 'human'", "error" in r and "reserved" in r["error"], r)
+        r = rest("send_message", agent="all", to=A, body="spoof")
+        check("REST: can't send as 'all'", "error" in r and "reserved" in r["error"], r)
+
         r = data(await call_a("export_transcript", thread=THREAD))
         check("transcript exported", r["messages"] == 1, r)
 
