@@ -9,6 +9,7 @@ pull requests; once an idea is concrete, it gets written up in this folder.
 | [decisions.md](decisions.md) | Decisions agreed so far, with links to where they were discussed |
 | [host-agent-protocol.md](host-agent-protocol.md) | The contract between the hub and the host agent |
 | [hub.md](hub.md) | What the hub side does today: protocol v1, v0 still accepted (#4, #13) |
+| [matrix.md](matrix.md) | The messaging matrix: strict mode, grants, identity classes (#8) |
 
 The relay's existing collaboration prompt for agents is
 [PROTOCOL.md](../PROTOCOL.md) in the repo root.

@@ -187,8 +187,11 @@ with `bad_request`.
 ```
 
 The hub dedupes on `(host, escalation_id)`; a repeat returns
-`duplicate: true` without opening a second card or alert. The host's
-`ts` is informational; the hub records its own receive time (per §4).
+`duplicate: true` without opening a second card or alert. A host agent
+mints a new `escalation_id` for each blocked episode; a repeat of an id
+is only ever a retry of the same card, which `duplicate: true` covers
+whether or not the hub has closed it. The host's `ts` is
+informational; the hub records its own receive time (per §4).
 
 ## 4. Status report (heartbeat)
 
@@ -332,8 +335,12 @@ When an actuator reports `blocked`, the host agent escalates via
   suppresses the heartbeat's "newly blocked" alert; normal alerts resume
   once the escalation closes. The hub closes an open escalation when its
   answer is applied, when `ignore` is chosen, when a heartbeat reports
-  that agent in any state other than `blocked`, or when the host is
-  revoked, forgotten, or re-invited. If an answer is already in flight
+  that agent in any state other than `blocked`, when a heartbeat no
+  longer lists the agent, or when the host is revoked, forgotten, or
+  re-invited. An answer to an escalation the hub has closed — by any
+  close event, or because the host's invite hash no longer matches — is
+  refused with `stale_escalation`, carrying the reason. If an answer is
+  already in flight
   when a heartbeat unblocks the agent, the host still re-checks state at
   delivery and reports `outcome: "failed"` with
   `detail: "stale_escalation"`.
