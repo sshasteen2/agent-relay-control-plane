@@ -203,6 +203,8 @@ shortcut (`.\relay` on Windows, `./relay.sh` on macOS/Linux; both are short for
 
 Give every agent the prompt in [PROTOCOL.md](PROTOCOL.md), with its own relay name.
 
+Relay names are case-sensitive: `Claude` and `claude` are two different agents. A name is 1–40 letters, digits, `_`, `.` or `-`.
+
 **Claude Code**
 
 ```powershell
