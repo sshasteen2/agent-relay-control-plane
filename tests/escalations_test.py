@@ -753,6 +753,66 @@ async def main():
           fgt_row["closed_at"] is not None and fgt_row["close_reason"] == "host_forgotten",
           dict(fgt_row))
 
+    # --- 8b. A schema-2 forget can drop the hosts row and leave the invite.
+    # Those cards are not open: they are not listed, take no answer, and do not
+    # suppress alerts. A missing invite is the same. A current card is unchanged.
+    Hg, Hi, Hl = f"esc-or-gone-{RUN}", f"esc-or-inv-{RUN}", f"esc-or-live-{RUN}"
+    setup_host(Hg, ALL_ACTIONS)
+    setup_host(Hi, ALL_ACTIONS)
+    setup_host(Hl, ALL_ACTIONS)
+    esc_g, esc_i, esc_l = f"esc-gone-{RUN}", f"esc-inv-{RUN}", f"esc-live-{RUN}"
+    hosts.host_escalate(Hg, **sample_question(esc_g, agent="gone-ag"))
+    hosts.host_escalate(Hi, **sample_question(esc_i, agent="inv-ag"))
+    hosts.host_escalate(Hl, **sample_question(esc_l, agent="live-ag"))
+    with hosts._con() as con:
+        con.execute("DELETE FROM hosts WHERE name=?", (Hg,))
+    core.revoke_invite(Hi)
+
+    open_ids = {e["escalation_id"] for e in hosts.list_escalations()}
+    check("list_escalations omits a card whose hosts row is gone",
+          esc_g not in open_ids, open_ids)
+    check("list_escalations omits a card whose invite is gone",
+          esc_i not in open_ids, open_ids)
+    check("list_escalations still includes a card on the current invite",
+          esc_l in open_ids, open_ids)
+    gone_rows = hosts.list_escalations(host=Hg, include_closed=True)
+    check("a card whose hosts row is gone is not open (host_forgotten)",
+          len(gone_rows) == 1 and gone_rows[0]["open"] is False
+          and gone_rows[0]["close_reason"] == "host_forgotten"
+          and gone_rows[0]["closed_at"] is None,
+          gone_rows)
+    inv_rows = hosts.list_escalations(host=Hi, include_closed=True)
+    check("a card whose invite is gone is not open (invite_revoked)",
+          len(inv_rows) == 1 and inv_rows[0]["open"] is False
+          and inv_rows[0]["close_reason"] == "invite_revoked",
+          inv_rows)
+    expect_host_error(
+        "answering a card whose hosts row is gone returns stale_escalation",
+        lambda: hosts.answer_escalation(esc_g, host=Hg, option="yes"),
+        code="stale_escalation",
+    )
+    expect_host_error(
+        "answering a card whose invite is gone returns stale_escalation",
+        lambda: hosts.answer_escalation(esc_i, host=Hi, option="yes"),
+        code="stale_escalation",
+    )
+    before_inv_hb = len(alerts_bodies())
+    hosts.host_heartbeat(Hi, v=1, agents=[
+        {"agent": "inv-ag", "harness": "claude-code", "state": "blocked"},
+    ])
+    inv_hb = alerts_bodies()[before_inv_hb:]
+    check("a card whose invite is gone does not suppress the newly-blocked alert",
+          any("inv-ag" in a and "is blocked" in a for a in inv_hb), inv_hb)
+    before_live_hb = len(alerts_bodies())
+    hosts.host_heartbeat(Hl, v=1, agents=[
+        {"agent": "live-ag", "harness": "claude-code", "state": "blocked"},
+    ])
+    live_hb = alerts_bodies()[before_live_hb:]
+    check("a card on the current invite still suppresses the newly-blocked alert",
+          not any("live-ag" in a and "is blocked" in a for a in live_hb), live_hb)
+    for name in (Hg, Hi, Hl):
+        hosts.forget_host(name)
+
     # --- 9. CLI end-to-end: relay escalations and relay answer
     esc_cli = f"esc-cli-{RUN}"
     hosts.host_escalate(H1, **sample_question(esc_cli, agent="cli-ag"))

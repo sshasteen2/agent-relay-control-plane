@@ -1436,8 +1436,15 @@ def check_overdue_commands(now_ts: str | None = None) -> list[str]:
 # human-only through the relay CLI.
 
 def _has_open_escalation(con, host: str, agent: str, current_hash: str | None) -> bool:
-    """True when an open escalation bound to the host's current invite exists."""
+    """True when an open escalation bound to this host's current invite exists.
+
+    A missing hosts row, a missing invite, or a hash that no longer matches
+    does not suppress the heartbeat's newly-blocked alert. Heartbeat already
+    refuses a host with no row; the hosts check keeps the rule in this function.
+    """
     if not current_hash:
+        return False
+    if con.execute("SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone() is None:
         return False
     return con.execute(
         "SELECT 1 FROM host_escalations "
@@ -1630,7 +1637,19 @@ def _esc_row(con, row, current_hashes: dict[str, str | None],
     d = dict(row)
     d["options"] = json.loads(d["options"]) if d.get("options") else []
     cur_hash = current_hashes.get(d["host"])
-    d["open"] = d["closed_at"] is None and cur_hash is not None and d["invite_hash"] == cur_hash
+    host_present = d["host"] in host_meta
+    hash_ok = cur_hash is not None and d["invite_hash"] == cur_hash
+    d["open"] = d["closed_at"] is None and host_present and hash_ok
+    # A schema-2 forget can delete the hosts row and leave the invite, so a
+    # matching hash is not enough. These reasons match the invite sweep; they
+    # are reported here and not written, same as a hash mismatch.
+    if d["closed_at"] is None and not d["open"]:
+        if not host_present:
+            d["close_reason"] = "host_forgotten"
+        elif cur_hash is None:
+            d["close_reason"] = "invite_revoked"
+        else:
+            d["close_reason"] = "invite_replaced"
     in_flight = con.execute(
         "SELECT id FROM host_commands "
         "WHERE host=? AND escalation_id=? AND state IN ('queued', 'delivered') LIMIT 1",
@@ -1763,8 +1782,15 @@ def answer_escalation(
                 "stale_escalation",
                 f"Escalation '{escalation_id}' on host '{resolved_host}' is already "
                 f"closed ({row['close_reason']}).")
+        host_present = con.execute(
+            "SELECT 1 FROM hosts WHERE name=?", (resolved_host,)).fetchone() is not None
         inv = con.execute(
             "SELECT token_hash FROM invites WHERE agent=?", (resolved_host,)).fetchone()
+        if not host_present:
+            raise HostError(
+                "stale_escalation",
+                f"Escalation '{escalation_id}' on host '{resolved_host}' belongs to a "
+                "forgotten host and is closed.")
         if inv is None or inv["token_hash"] != row["invite_hash"]:
             raise HostError(
                 "stale_escalation",

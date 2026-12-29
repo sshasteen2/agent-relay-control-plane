@@ -111,8 +111,9 @@ reboots resume the same identity and the same queued commands — nothing
 comes back as a new host. Commands are bound to the host invite's
 `token_hash` when queued, and `host_fetch` delivers a command only if
 the invite's hash still matches. Escalations record the same hash when
-opened, and a card whose hash no longer matches counts as closed: it
-takes no answer and suppresses no alerts. Revoking the invite, forgetting the
+opened, and a card whose host row is gone, whose invite is gone, or whose
+hash no longer matches counts as closed: it takes no answer and suppresses
+no alerts. Revoking the invite, forgetting the
 host, or re-inviting (with or without `--host`) closes queued commands
 as `rejected` (with reason), closes open escalations, and resets
 `tier_ceiling` to 1; any command already delivered without a result
@@ -338,12 +339,11 @@ When an actuator reports `blocked`, the host agent escalates via
   that agent in any state other than `blocked`, when a heartbeat no
   longer lists the agent, or when the host is revoked, forgotten, or
   re-invited. An answer to an escalation the hub has closed — by any
-  close event, or because the host's invite hash no longer matches — is
-  refused with `stale_escalation`, carrying the reason. If an answer is
-  already in flight
-  when a heartbeat unblocks the agent, the host still re-checks state at
-  delivery and reports `outcome: "failed"` with
-  `detail: "stale_escalation"`.
+  close event, or because the host row is gone, the invite is gone, or the
+  invite hash no longer matches — is refused with `stale_escalation`,
+  carrying the reason. If an answer is already in flight when a heartbeat
+  unblocks the agent, the host still re-checks state at delivery and
+  reports `outcome: "failed"` with `detail: "stale_escalation"`.
 - The `answer` command (`agent.answer` with `escalation_id` + `option`
   or free text) is tier 4: issued by a human client, delivered through
   the state-gated actuator, audited with the responder's identity. One
