@@ -888,6 +888,97 @@ async def main():
           and ("command_result_overdue", "hub") in aud_actions,
           aud_actions)
 
+    # --- 20. Sweeps close commands a schema-2 hub orphaned, and do not alert.
+    # Schema-2 forget_host deletes the hosts row and revokes the invite only when
+    # host_invites was still present, so the invite (and its hash) can outlive the
+    # host. Rows are planted directly: the current revoke and forget paths already
+    # sweep, and these leftovers are what that older hub leaves behind.
+    orphan_hosts = {
+        "invite": f"cmd-or-inv-{RUN}",   # hosts row kept, invite deleted
+        "hash": f"cmd-or-hash-{RUN}",    # hosts row and invite kept, hash stale
+        "host": f"cmd-or-host-{RUN}",    # hosts row deleted, invite still matches
+        "both": f"cmd-or-both-{RUN}",    # hosts row and invite both gone
+        "live": f"cmd-or-live-{RUN}",    # current invite; existing behavior
+    }
+    for name in orphan_hosts.values():
+        setup_host(name, ["status.get"])
+    queued = {k: hosts.queue_command(name, "status.get", {}) for k, name in orphan_hosts.items()}
+    delivered = {k: hosts.queue_command(name, "status.get", {}) for k, name in orphan_hosts.items()}
+    kept = hosts.queue_command(orphan_hosts["live"], "status.get", {})
+    delivered_at = core.now()
+    with hosts._con() as con:
+        for cmd in delivered.values():
+            con.execute(
+                "UPDATE host_commands SET state='delivered', delivered_at=? WHERE id=?",
+                (delivered_at, cmd["id"]))
+        con.execute("UPDATE host_commands SET invite_hash=? WHERE host=?",
+                    ("stale-hash", orphan_hosts["hash"]))
+        con.execute("DELETE FROM hosts WHERE name=?", (orphan_hosts["host"],))
+        con.execute("DELETE FROM hosts WHERE name=?", (orphan_hosts["both"],))
+    core.revoke_invite(orphan_hosts["invite"])
+    core.revoke_invite(orphan_hosts["both"])
+    sweep_at = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(
+        seconds=hosts.COMMAND_TTL_SECONDS + hosts.COMMAND_RESULT_ALERT_SECONDS + 60)
+    sweep_ts = sweep_at.isoformat(timespec="seconds")
+    with hosts._con() as con:
+        con.execute(
+            "UPDATE host_commands SET expires_at=? WHERE id=?",
+            ((sweep_at + timedelta(days=1)).isoformat(timespec="seconds"), kept["id"]))
+
+    def hub_audit(action, cmd_id, fragment):
+        return any(
+            e["action"] == action and e["actor"] == "hub" and cmd_id in (e["detail"] or "")
+            and fragment in (e["detail"] or "")
+            for e in hosts.list_audit(1000))
+
+    expired_ids = hosts.expire_commands(now_ts=sweep_ts)
+    quiet = (
+        ("invite", "invite_revoked", "missing invite"),
+        ("hash", "invite_replaced", "stale invite hash"),
+        ("host", "host_forgotten", "missing hosts row"),
+        ("both", "host_forgotten", "missing hosts row and invite"),
+    )
+    for key, reason, label in quiet:
+        row = hosts.get_command(queued[key]["id"])
+        check(f"expire_commands closes a queued command ({label}) as {reason} with no alert",
+              row["state"] == "closed" and row["outcome"] == "rejected" and row["reason"] == reason
+              and queued[key]["id"] not in expired_ids and not alerts_about(queued[key]["id"])
+              and hub_audit("command_rejected", queued[key]["id"], f"reason={reason}"),
+              (expired_ids, row, alerts_about(queued[key]["id"])))
+    live_q = hosts.get_command(queued["live"]["id"])
+    check("expire_commands still alerts a queued command on the current invite",
+          queued["live"]["id"] in expired_ids
+          and live_q["state"] == "closed" and live_q["outcome"] == "expired"
+          and live_q["reason"] == "ttl_expired"
+          and any("expired" in m for m in alerts_about(queued["live"]["id"]))
+          and hub_audit("command_expired", queued["live"]["id"], "expires_at="),
+          (expired_ids, live_q, alerts_about(queued["live"]["id"])))
+    kept_row = hosts.get_command(kept["id"])
+    check("expire_commands leaves a not-yet-due command on the current invite queued",
+          kept["id"] not in expired_ids and kept_row["state"] == "queued",
+          kept_row)
+
+    alerted_ids = hosts.check_overdue_commands(now_ts=sweep_ts)
+    for key, reason, label in quiet:
+        row = hosts.get_command(delivered[key]["id"])
+        detail_msg = f"{reason.replace('_', ' ')} before a result; the action may have run"
+        check(f"check_overdue_commands closes a delivered command ({label}) as {reason} with no alert",
+              row["state"] == "closed" and row["outcome"] == "failed" and row["reason"] == reason
+              and row["detail"] == detail_msg and row["overdue_alerted_at"] is None
+              and delivered[key]["id"] not in alerted_ids and not alerts_about(delivered[key]["id"])
+              and hub_audit("command_failed", delivered[key]["id"], detail_msg),
+              (alerted_ids, row, alerts_about(delivered[key]["id"])))
+    live_d = hosts.get_command(delivered["live"]["id"])
+    check("check_overdue_commands still alerts a delivered command on the current invite",
+          delivered["live"]["id"] in alerted_ids
+          and live_d["state"] == "delivered" and live_d["overdue_alerted_at"] is not None
+          and any("no result yet" in m for m in alerts_about(delivered["live"]["id"]))
+          and hub_audit("command_result_overdue", delivered["live"]["id"], "delivered_at="),
+          (alerted_ids, live_d, alerts_about(delivered["live"]["id"])))
+
+    for name in orphan_hosts.values():
+        hosts.forget_host(name)
+
     # Cleanup throwaway hosts and agent invite
     core.revoke_invite(AGENT_CALLER)
     for h in (H1, H2, H3, HF, HF2, HF_UNREG):

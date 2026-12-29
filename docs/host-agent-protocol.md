@@ -403,6 +403,10 @@ generic card with `"kind": "blocked"` and options from `wake`,
   - `unsupported`: the host no longer advertises the action at fetch.
   - `failed`: a command already `delivered` without a result when the
     host's invite is revoked (the action may have run).
+  A command whose host row is gone, whose invite is gone, or whose invite
+  hash no longer matches is closed by the same watchdog without an alert:
+  still queued as `rejected` (`host_forgotten`, `invite_revoked`, or
+  `invite_replaced`), already delivered as `failed`.
 - **Expiry.** Undelivered commands live for `RELAY_COMMAND_TTL_SECONDS`
   (default 3600). The issuer may pass a shorter `--expires`, never a
   longer one, so `expires_at = min(requested, issued + TTL)`. Expired
