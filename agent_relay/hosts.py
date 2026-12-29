@@ -938,19 +938,85 @@ def list_commands(host: str | None = None, *, open_only: bool = False,
     return [_cmd_row(r) for r in reversed(rows)]
 
 
+def _orphan_command_reason(con, host: str, stored_hash: str,
+                           seen: dict[str, tuple[bool, str | None]]) -> str | None:
+    """Why a command no longer belongs to a live host, or None if it does.
+
+    Schema-2 forget_host deletes the hosts row and the host_invites marker, and
+    revokes the invite only when that marker was still there, so a forgotten
+    host can leave a matching invite behind. A missing hosts row is therefore
+    host_forgotten even when the hash still matches. A hosts row with no invite
+    is invite_revoked; a hosts row whose hash differs is invite_replaced. Those
+    are the reasons _sweep_host_on_invite_change records. The sweeps close these
+    quietly (audit, no alert): the current hub already alerted when it did the
+    sweep itself, and a schema-2 hub could not.
+    """
+    if host not in seen:
+        present = con.execute(
+            "SELECT 1 FROM hosts WHERE name=?", (host,)).fetchone() is not None
+        inv = con.execute(
+            "SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+        seen[host] = (present, None if inv is None else inv["token_hash"])
+    present, token_hash = seen[host]
+    if not present:
+        return "host_forgotten"
+    if token_hash is None:
+        return "invite_revoked"
+    if token_hash != stored_hash:
+        return "invite_replaced"
+    return None
+
+
+def _close_orphaned_command(con, row, reason: str, ts: str, *, delivered: bool) -> None:
+    """Close one command a missing host or invite left behind. No alert."""
+    target = f"{row['host']}/{row['agent']}" if row["agent"] else row["host"]
+    if delivered:
+        detail_msg = f"{reason.replace('_', ' ')} before a result; the action may have run"
+        if con.execute(
+            "UPDATE host_commands SET state='closed', completed_at=?, "
+            "outcome='failed', reason=?, detail=? "
+            "WHERE id=? AND state='delivered' AND overdue_alerted_at IS NULL",
+            (ts, reason, detail_msg, row["id"])
+        ).rowcount:
+            audit(con, "hub", "command_failed", tier=row["tier"], target=target,
+                  result="failed",
+                  detail=f"id={row['id']} action={row['action']} {detail_msg}")
+        return
+    if con.execute(
+        "UPDATE host_commands SET state='closed', completed_at=?, "
+        "outcome='rejected', reason=? WHERE id=? AND state='queued'",
+        (ts, reason, row["id"])
+    ).rowcount:
+        audit(con, "hub", "command_rejected", tier=row["tier"], target=target,
+              result="rejected",
+              detail=f"id={row['id']} action={row['action']} reason={reason}")
+
+
 def expire_commands(now_ts: str | None = None) -> list[str]:
     """Close queued commands whose expires_at has passed and alert the human.
-    Does zero writes when nothing is due. Called by the watchdog and CLI."""
+
+    A command with no hosts row, no invite, or a different invite hash is closed
+    with the same reason and audit event as _sweep_host_on_invite_change, and
+    without an alert. Does zero writes when nothing is due. Called by the
+    watchdog and CLI.
+    """
     ts = now_ts or now()
     with _con() as con:
         due = con.execute(
-            "SELECT id, host, agent, action, tier, expires_at FROM host_commands "
+            "SELECT id, host, invite_hash, agent, action, tier, expires_at "
+            "FROM host_commands "
             "WHERE state='queued' AND expires_at <= ? ORDER BY rowid",
             (ts,)).fetchall()
         if not due:
             return []
         expired = []
+        seen: dict[str, tuple[bool, str | None]] = {}
+        con.execute("BEGIN IMMEDIATE")
         for r in due:
+            reason = _orphan_command_reason(con, r["host"], r["invite_hash"], seen)
+            if reason:
+                _close_orphaned_command(con, r, reason, ts, delivered=False)
+                continue
             if con.execute(
                 "UPDATE host_commands SET state='closed', completed_at=?, "
                 "outcome='expired', reason='ttl_expired' "
@@ -1214,22 +1280,31 @@ def host_result(host: str, id: str = "", outcome: str = "", reason: str = "",
 def check_overdue_commands(now_ts: str | None = None) -> list[str]:
     """Alert the human once for delivered commands with no host_result past
     COMMAND_RESULT_ALERT_SECONDS. Commands stay 'delivered' so a late result is
-    still accepted. Does zero writes when nothing is overdue."""
+    still accepted. A command with no hosts row, no invite, or a different
+    invite hash is closed as failed, with the same reason and audit event as
+    _sweep_host_on_invite_change, and without an overdue alert. Does zero
+    writes when nothing is overdue."""
     now_dt = _parse(now_ts) if now_ts else datetime.now(timezone.utc)
     cutoff = (now_dt - timedelta(seconds=COMMAND_RESULT_ALERT_SECONDS)).isoformat(
         timespec="seconds")
     ts = now_ts or now()
     with _con() as con:
         due = con.execute(
-            "SELECT id, host, agent, action, tier, delivered_at FROM host_commands "
+            "SELECT id, host, invite_hash, agent, action, tier, delivered_at "
+            "FROM host_commands "
             "WHERE state='delivered' AND overdue_alerted_at IS NULL "
             "AND delivered_at IS NOT NULL AND delivered_at <= ? ORDER BY rowid",
             (cutoff,)).fetchall()
         if not due:
             return []
         alerted = []
+        seen: dict[str, tuple[bool, str | None]] = {}
         con.execute("BEGIN IMMEDIATE")
         for r in due:
+            reason = _orphan_command_reason(con, r["host"], r["invite_hash"], seen)
+            if reason:
+                _close_orphaned_command(con, r, reason, ts, delivered=True)
+                continue
             if con.execute(
                 "UPDATE host_commands SET overdue_alerted_at=? "
                 "WHERE id=? AND state='delivered' AND overdue_alerted_at IS NULL",
