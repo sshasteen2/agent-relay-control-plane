@@ -76,6 +76,22 @@ def _parse_duration(spec: str) -> int:
     return secs
 
 
+def _print_closed(closed: dict) -> None:
+    """Print commands an invite change or forget closed. The hub audited them
+    and sent no alert; a delivered command says the action may have run."""
+    rejected = closed.get("rejected") or []
+    failed = closed.get("failed") or []
+    if rejected:
+        print(f"Closed {len(rejected)} queued command(s):")
+        for c in rejected:
+            print(f"  {c['id']}  {c['action']}  {c['agent'] or '-'}")
+    if failed:
+        print(f"Closed {len(failed)} delivered command(s) without a result "
+              "(the action may have run):")
+        for c in failed:
+            print(f"  {c['id']}  {c['action']}  {c['agent'] or '-'}  {c['detail']}")
+
+
 def _ago(ts: str) -> str:
     from datetime import datetime, timezone
     secs = int((datetime.now(timezone.utc) - datetime.fromisoformat(ts)).total_seconds())
@@ -191,17 +207,19 @@ def main() -> None:
     elif a.cmd == "invite":
         token = core.create_invite(a.agent)
         if a.host:
-            hosts.mark_host_invite(a.agent)
+            closed = hosts.mark_host_invite(a.agent)
         else:
-            hosts.unmark_host_invite(a.agent, reason="invite_replaced")
+            closed = hosts.unmark_host_invite(a.agent, reason="invite_replaced")
         _print_invite(a.agent, token, a.url)
         if a.host:
             print(f"\nThis is a host invite: '{a.agent}' can register as a machine "
                   "(host_register / host_heartbeat).")
+        _print_closed(closed)
     elif a.cmd == "revoke":
-        hosts.unmark_host_invite(a.agent)
+        closed = hosts.unmark_host_invite(a.agent)
         print(f"Revoked {a.agent}'s invite." if core.revoke_invite(a.agent)
               else f"{a.agent} had no invite.")
+        _print_closed(closed)
     elif a.cmd == "invites":
         for i in core.list_invites() or [{"agent": "(none yet)", "created_at": ""}]:
             print(f"{i['agent']:<14} {i['created_at']}")
@@ -319,12 +337,16 @@ def main() -> None:
             print("  No grants yet.")
         print("May broadcast: " + (", ".join(g["broadcast"]) or "only the human"))
     elif a.cmd == "forget-host":
-        print(f"Forgot {a.host} and revoked its host invite. To bring it back: "
-              f"relay invite {a.host} --host" if hosts.forget_host(a.host)
-              else f"No host named {a.host}.")
+        forgotten = hosts.forget_host(a.host)
+        if forgotten["forgotten"]:
+            print(f"Forgot {a.host} and revoked its host invite. To bring it back: "
+                  f"relay invite {a.host} --host")
+            _print_closed(forgotten)
+        else:
+            print(f"No host named {a.host}.")
     elif a.cmd == "host-ceiling":
         try:
-            res = hosts.set_tier_ceiling(a.host, a.ceiling)
+            res = hosts.set_tier_ceiling(a.host, a.ceiling, actor=core.HUMAN)
         except core.RelayError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
@@ -354,7 +376,8 @@ def main() -> None:
             cmd_args["args"] = a.start_args
         try:
             expires_in = _parse_duration(a.expires) if a.expires is not None else None
-            cmd = hosts.queue_command(a.host, a.action, cmd_args, expires_in=expires_in)
+            cmd = hosts.queue_command(a.host, a.action, cmd_args, expires_in=expires_in,
+                                      issued_by=core.HUMAN)
         except core.RelayError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
@@ -385,7 +408,7 @@ def main() -> None:
                       f"{target:<20} expires={c['expires_at']}{extra}")
     elif a.cmd == "cancel":
         try:
-            cmd = hosts.cancel_command(a.cmd_id)
+            cmd = hosts.cancel_command(a.cmd_id, actor=core.HUMAN)
         except core.RelayError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
@@ -429,10 +452,13 @@ def main() -> None:
             res = hosts.answer_escalation(
                 a.escalation_id, host=a.host, option=chosen_option, text=a.text,
                 confirm_standing_permission=a.confirm_standing_permission,
-                expires_in=expires_in)
+                issued_by=core.HUMAN, expires_in=expires_in)
         except core.RelayError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
+        for c in res.get("expired_commands") or []:
+            print(f"Closed {c['id']}  {c['action']}  {c['agent'] or '-'}  "
+                  "(expired before delivery)")
         if res["closed"]:
             print(f"Ignored escalation {res['escalation_id']} "
                   f"({res['host']}/{res['agent']}); card closed.")

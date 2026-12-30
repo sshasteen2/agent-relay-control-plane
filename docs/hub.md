@@ -201,46 +201,58 @@ The hub will drop v0 once no v0 host agents are left.
   The machine stays in the status view and will show as DOWN, with a drop-off
   alert. Use `forget-host` to remove a machine for good.
 
-## Commands (human CLI)
+## Commands (owner CLI)
 
-Issuing and cancelling commands is human-only through the relay CLI — there is
-no REST or MCP tool for issuing commands:
+Issuing, changing a tier ceiling, and cancelling require the `commands.issue`
+capability, seeded on the owner class beside `matrix.manage`. The CLI passes
+the actor explicitly (there is no default). Today only the local relay CLI
+holds an owner-class credential, and there is no REST or MCP tool for issuing
+commands:
 
 - `relay host-ceiling <host> <1-3>`: set a host's `tier_ceiling`. Lowering it
   closes queued commands above the new ceiling (except tier 4) as `rejected`
-  (`ceiling_lowered`) and alerts the human.
+  (`ceiling_lowered`) and prints each closed command. No alert.
 - `relay command <host> <action> [--agent ...] [--text ...] [--timeout S] [--harness ...] [--mode resident|oneshot] [--cwd ...] [--arg ...] [--expires 10m]`:
   validate arguments against the protocol §5 table, check the host's advertised
-  `actions` and `tier_ceiling`, enforce the 8 KB UTF-8 cap on `agent.prompt`
-  and the 100 queued-command limit per host (`rate_limited`), and enqueue the command bound to
-  the host invite's `token_hash`. Warns when the host has never called
-  `host_fetch`.
+  `actions` and `tier_ceiling`, enforce the 8 KB UTF-8 cap on `agent.prompt`,
+  the 1–3600 range on `timeout_s` (the host may clamp that further to its own
+  maximum), 80 UTF-8 bytes on `agent` and `harness`, and 50 values of at most
+  1,024 UTF-8 bytes each on `agent.start` `--arg` (refused, not truncated),
+  and the 100 queued-command limit per host (`rate_limited`), and enqueue the
+  command bound to the host invite's `token_hash`. Warns when the host has
+  never called `host_fetch`.
 - `relay commands [cmd_id] [--host H] [--open] [-n N]`: list commands or inspect
   one by id.
 - `relay cancel <cmd_id>`: cancel a queued command (closed as `rejected` with
-  reason `cancelled`).
+  reason `cancelled`) and print it. No alert.
 - `relay escalations [--host H] [--all] [-n N]`: list open escalation cards
   within `RELAY_ESCALATION_TTL_SECONDS` (or all/closed cards with `--all`).
 - `relay answer <escalation_id> [option] [--host H] [--option ID] [--text ...] [--confirm-standing-permission] [--expires 10m]`:
-  answer an open escalation. Question cards queue tier-4 `agent.answer` (not
-  limited by `tier_ceiling`, still requires `agent.answer` advertised;
-  standing-permission options require `--confirm-standing-permission`). Generic
-  blocked cards map `wake`/`prompt`/`interrupt` to the real `agent.*` command
-  under the normal ceiling and advertised-action checks, or close the card on
-  `ignore`. Answers outlive the escalation's alert TTL; only one answer may be
-  in flight per escalation at a time. Escalations close when their answer is
-  applied, when `ignore` is chosen, when a heartbeat reports the agent in any
-  state other than `blocked`, when a heartbeat no longer lists the agent, or
-  when the host is revoked, forgotten, or re-invited.
+  answer an open escalation. Requires `commands.issue`, same as issuing, and
+  the CLI passes the actor explicitly. Question cards queue tier-4
+  `agent.answer` (not limited by `tier_ceiling`, still requires `agent.answer`
+  advertised; standing-permission options require `--confirm-standing-permission`).
+  Generic blocked cards map `wake`/`prompt`/`interrupt` to the real `agent.*`
+  command under the normal ceiling, advertised-action checks, and the same
+  argument caps as `relay command`, or close the card on `ignore`. Answers
+  outlive the escalation's alert TTL; only one answer may be in flight per
+  escalation at a time. Escalations close when their answer is applied, when
+  `ignore` is chosen, when a heartbeat reports the agent in any state other
+  than `blocked`, when a heartbeat no longer lists the agent, or when the host
+  is revoked, forgotten, or re-invited. A previous answer that has already
+  expired is closed and printed, not alerted.
 
 Undelivered commands live for at most `RELAY_COMMAND_TTL_SECONDS` (default
 3600); `--expires` may shorten the deadline, never lengthen it. The 15-second
-watchdog expires overdue queued commands and alerts once if a delivered command
-has no `host_result` after `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600);
-late results are still accepted. Revoking,
-replacing, or forgetting a host closes its queued commands as `rejected`,
-closes delivered commands without a result as `failed`, closes open
-escalations, and resets its `tier_ceiling` to 1.
+watchdog expires overdue queued commands, audits each one, and sends one
+summary alert per sweep. It also alerts once if a delivered command has no
+`host_result` after `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600); late
+results are still accepted. Revoking, replacing, or forgetting a host closes
+its queued commands as `rejected`, closes delivered commands without a result
+as `failed` (the CLI prints that the action may have run), closes open
+escalations, and resets its `tier_ceiling` to 1. Those closures are audited
+and printed, not alerted. A command left behind with no host row, no invite,
+or a different invite hash is closed the same way, quietly, with no alert.
 
 ## Upgrades and rollback
 

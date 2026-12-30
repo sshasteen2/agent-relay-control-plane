@@ -117,21 +117,23 @@ no alerts. Revoking the invite, forgetting the
 host, or re-inviting (with or without `--host`) closes queued commands
 as `rejected` (with reason), closes open escalations, and resets
 `tier_ceiling` to 1; any command already delivered without a result
-closes as `failed` on revoke and alerts the human.
+closes as `failed`. The CLI prints what closed, including that the action
+may have run, and sends no alert.
 
 A `name` that doesn't match the invite identity is refused with
 `unauthorized` and audited — the hub knows the host by its invite.
 `tier_ceiling` (1–3, default 1, view) caps the command tiers the hub
 will deliver to this host; tier 4 (`agent.answer`) is gated by the
-issuer — only human identities issue it — not by the ceiling, though it
+issuer — only an identity with `commands.issue` issues it — not by the
+ceiling, though it
 still requires the host to advertise `agent.answer`. The ceiling is the
 human's authorization choice, set via `relay host-ceiling` (audited) and
 never derived from the `actions` the host advertises: actions say what a
 host *can* do, the ceiling what the hub *will* deliver, and the hub
 checks both at queue time and again at fetch. Lowering the ceiling
 closes queued commands above the new ceiling as `rejected`
-(`ceiling_lowered`), alerts the human, and prints each closed command
-(id, action, agent).
+(`ceiling_lowered`) and prints each closed command (id, action, agent).
+No alert: the person who lowered it is at the CLI.
 
 `host_heartbeat` doubles as the heartbeat; a host that stops reporting
 goes stale on the hub's side (drop-off alerts), and its queued commands
@@ -245,9 +247,11 @@ detail beyond what the name already says.
 ## 5. Commands
 
 The hub queues commands per host; the host agent fetches, executes and
-acks. Issuing and answering require an owner-class credential; today
-only the relay CLI holds one (so in phase 1 there is no agent issuing at
-any tier, and no REST or MCP issuing tools). Envelope:
+acks. Issuing and answering require the `commands.issue` capability,
+seeded on the owner class beside `matrix.manage`. Today only the relay
+CLI holds an owner-class credential (so in phase 1 there is no agent
+issuing at any tier, and no REST or MCP issuing tools), and it passes
+that actor explicitly — there is no default. Envelope:
 
 ```json
 {
@@ -298,6 +302,14 @@ refused with `rate_limited` and a clear message. `agent.prompt` carries
 text only, capped at 8 KB (8,192 bytes of UTF-8, a payload limit: Python
 `len(text.encode())`, Go `len(text)`) — large payloads belong in files
 the agent can read, referenced by path, not inlined into the command.
+`timeout_s`, when given, must be a number from 1 to 3600 inclusive. The
+hub refuses anything outside that range with `bad_request` and does not
+clamp it; the host clamps a value the hub accepted down to the host's
+own maximum, which may be lower. `agent` and `harness` are at most 80
+bytes of UTF-8. `agent.start`'s `args` is at most 50 strings, each at
+most 1,024 bytes of UTF-8. Over any of these the hub refuses the command
+with `bad_request` and does not truncate: a shortened name would point
+at a different agent.
 
 ## 6. Escalation and answers
 
@@ -395,7 +407,11 @@ generic card with `"kind": "blocked"` and options from `wake`,
   `timeout_s`). `submitted-unknown` is never retried automatically; a
   human decides whether to resend.
 - **Hub-recorded outcomes.** When a command cannot be delivered, the hub
-  closes it directly and alerts the human:
+  closes it directly and audits every closure. Expiry, the one
+  hub-initiated closure, sends one summary alert per sweep. Lowering a
+  ceiling, replacing or revoking an invite, forgetting a host, and
+  cancelling print what they closed and send no alert; a delivered
+  command closed that way says the action may have run:
   - `expired`: `expires_at` or TTL passed (at fetch or by the watchdog).
   - `rejected` (with reason): `tier_ceiling` lowered (`ceiling_lowered`),
     invite revoked or replaced (re-invited), host forgotten, or command
@@ -411,9 +427,9 @@ generic card with `"kind": "blocked"` and options from `wake`,
   (default 3600). The issuer may pass a shorter `--expires`, never a
   longer one, so `expires_at = min(requested, issued + TTL)`. Expired
   commands are never delivered late: enforced at fetch and by the hub's
-  watchdog, which closes them as `expired` and alerts the issuer. The
-  hub's fetch-time check is authoritative; the host does not enforce
-  `expires_at` itself (host clocks skew and lie, §4).
+  watchdog, which closes them as `expired` and sends one summary alert
+  for the sweep. The hub's fetch-time check is authoritative; the host
+  does not enforce `expires_at` itself (host clocks skew and lie, §4).
 - **Idempotent acks.** `host_result` is idempotent: re-sending a result
   for the same command id changes nothing and echoes the stored outcome.
 

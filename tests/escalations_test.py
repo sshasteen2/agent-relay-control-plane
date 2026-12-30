@@ -35,6 +35,11 @@ def check(label, cond, detail=""):
         failures += 1
 
 
+def answer(escalation_id, **kw):
+    kw.setdefault("issued_by", core.HUMAN)
+    return hosts.answer_escalation(escalation_id, **kw)
+
+
 def expect_host_error(label, fn, *, code=None, status=None):
     try:
         res = fn()
@@ -441,7 +446,7 @@ async def main():
           aud_vanish[-5:])
     expect_host_error(
         "answering escalation closed by vanished agent returns stale_escalation",
-        lambda: hosts.answer_escalation(esc_vanish, host=H1, option="yes"),
+        lambda: answer(esc_vanish, host=H1, option="yes"),
         code="stale_escalation",
     )
     before_return = len(alerts_bodies())
@@ -466,26 +471,58 @@ async def main():
         {"agent": "vanish-ag", "harness": "claude-code", "state": "working"},
     ])
 
-    # --- 6. Answering question cards: human-only, tier 4 bypasses ceiling 1, standing-permission,
+    # --- 6. Answering question cards: commands.issue, tier 4 bypasses ceiling 1, standing-permission,
     #        one in flight, retry after failure/expiry, host_result applied closes card, TTL outlive
-    expect_host_error(
-        "agent cannot call answer_escalation",
-        lambda: hosts.answer_escalation(esc_q1, option="yes", issued_by="agent"),
+    def expect_type_error(label, fn):
+        try:
+            fn()
+            check(label, False, "succeeded unexpectedly")
+        except TypeError:
+            check(label, True)
+
+    expect_type_error("answer_escalation has no default actor",
+                      lambda: hosts.answer_escalation(esc_q1, option="yes"))
+    e = expect_host_error(
+        "actor without commands.issue cannot answer_escalation",
+        lambda: answer(esc_q1, option="yes", issued_by="agent"),
         code="unauthorized", status=403,
     )
+    check("answer refusal names commands.issue",
+          e is not None and "commands.issue" in str(e), e)
+    refused = [x for x in hosts.list_audit(50)
+               if x["result"] == "refused" and x["actor"] == "agent"
+               and x["action"] == "escalation_answered"]
+    check("answer refusal is audited with actor_class 'agent'",
+          bool(refused) and refused[-1]["actor_class"] == "agent"
+          and "commands.issue" in (refused[-1]["detail"] or ""), refused[-1:])
+
+    owner = f"esc-owner-{RUN}"
+    esc_owner = f"esc-owner-{RUN}"
+    hosts.host_escalate(H1, **sample_question(esc_owner, agent="owner-ag"))
+    with core._db() as con:
+        con.execute("INSERT INTO identity_classes VALUES (?, 'owner')", (owner,))
+    try:
+        owned = answer(esc_owner, option="yes", issued_by=owner)
+        check("owner-class identity not named human can answer_escalation",
+              owned["command"]["issued_by"] == owner and owned["action"] == "agent.answer",
+              owned)
+        hosts.cancel_command(owned["command"]["id"], actor=owner)
+    finally:
+        with core._db() as con:
+            con.execute("DELETE FROM identity_classes WHERE identity=?", (owner,))
     expect_host_error(
         "standing-permission option refused without confirmation",
-        lambda: hosts.answer_escalation(esc_q1, option="always"),
+        lambda: answer(esc_q1, option="always"),
         code="bad_request",
     )
     expect_host_error(
         "unknown-risk option refused without standing-permission confirmation",
-        lambda: hosts.answer_escalation(esc_q1, option="mystery"),
+        lambda: answer(esc_q1, option="mystery"),
         code="bad_request",
     )
 
     # H1 is still at default tier_ceiling=1; tier 4 agent.answer must still queue!
-    ans1 = hosts.answer_escalation(esc_q1, option="always", confirm_standing_permission=True)
+    ans1 = answer(esc_q1, option="always", confirm_standing_permission=True)
     cmd1 = ans1["command"]
     check("standing-permission option succeeds with confirmation at tier_ceiling=1",
           ans1["action"] == "agent.answer" and not ans1["closed"]
@@ -506,7 +543,7 @@ async def main():
     # Second answer while queued is refused
     expect_host_error(
         "second answer while first is queued is refused",
-        lambda: hosts.answer_escalation(esc_q1, option="yes"),
+        lambda: answer(esc_q1, option="yes"),
         code="bad_request",
     )
 
@@ -517,13 +554,13 @@ async def main():
           fetched)
     expect_host_error(
         "second answer while first is delivered is refused",
-        lambda: hosts.answer_escalation(esc_q1, option="yes"),
+        lambda: answer(esc_q1, option="yes"),
         code="bad_request",
     )
 
     # First answer fails -> escalation stays open and a second answer IS allowed
     hosts.host_result(H1, id=cmd1["id"], outcome="failed", detail="transient socket error", v=1)
-    ans2 = hosts.answer_escalation(esc_q1, text="Actually run only unit tests.")
+    ans2 = answer(esc_q1, text="Actually run only unit tests.")
     cmd2 = ans2["command"]
     check("after failed answer, free-text answer is allowed",
           cmd2["action"] == "agent.answer"
@@ -545,7 +582,7 @@ async def main():
           dict(erow_closed))
     expect_host_error(
         "answering already-closed escalation returns stale_escalation",
-        lambda: hosts.answer_escalation(esc_q1, option="yes"),
+        lambda: answer(esc_q1, option="yes"),
         code="stale_escalation",
     )
 
@@ -554,17 +591,17 @@ async def main():
     hosts.host_escalate(H1, **sample_question(esc_ft, agent="ft-ag"))
     expect_host_error(
         "free-text answer > 2000 Unicode chars refused",
-        lambda: hosts.answer_escalation(esc_ft, text="\u00e9" * 2001),
+        lambda: answer(esc_ft, text="\u00e9" * 2001),
         code="bad_request",
     )
 
     # Retry after an expired answer (without waiting for watchdog)
-    ans_exp = hosts.answer_escalation(esc_ft, option="yes", expires_in=60)
+    ans_exp = answer(esc_ft, option="yes", expires_in=60)
     past_iso = (datetime.now(timezone.utc) - timedelta(seconds=120)).isoformat(timespec="seconds")
     with hosts._con() as con:
         con.execute("UPDATE host_commands SET expires_at=? WHERE id=?",
                     (past_iso, ans_exp["command"]["id"]))
-    ans_after_exp = hosts.answer_escalation(esc_ft, option="yes")
+    ans_after_exp = answer(esc_ft, option="yes")
     check("new answer allowed after previous queued answer expires",
           ans_after_exp["command"]["id"] != ans_exp["command"]["id"], ans_after_exp)
 
@@ -587,7 +624,7 @@ async def main():
     all_list = hosts.list_escalations(host=H1, include_expired_ttl=True)
     check("include_expired_ttl=True shows old open escalation",
           any(e["escalation_id"] == esc_old for e in all_list))
-    ans_old = hosts.answer_escalation(esc_old, option="yes")
+    ans_old = answer(esc_old, option="yes")
     check("answering an escalation past its alert TTL still queues agent.answer",
           ans_old["command"]["action"] == "agent.answer", ans_old)
 
@@ -596,7 +633,7 @@ async def main():
     hosts.host_escalate(H2, **sample_question(esc_noans, agent="a2"))
     expect_host_error(
         "answering question card on host without agent.answer advertised returns unsupported_action",
-        lambda: hosts.answer_escalation(esc_noans, option="yes"),
+        lambda: answer(esc_noans, option="yes"),
         code="unsupported_action",
     )
 
@@ -622,12 +659,12 @@ async def main():
 
     expect_host_error(
         "answering generic blocked card with wake at ceiling 1 is refused by ceiling",
-        lambda: hosts.answer_escalation(esc_blk1, option="wake"),
+        lambda: answer(esc_blk1, option="wake"),
         code="unauthorized", status=403,
     )
 
     # Choosing ignore closes the card without queuing a command
-    res_ign = hosts.answer_escalation(esc_blk1, option="ignore")
+    res_ign = answer(esc_blk1, option="ignore")
     check("generic blocked card 'ignore' closes card without queuing a command",
           res_ign["closed"] is True and res_ign["command"] is None, res_ign)
     with hosts._con() as con:
@@ -639,7 +676,7 @@ async def main():
           and ign_row["answered_by"] == core.HUMAN, dict(ign_row))
 
     # Raise H2 ceiling to 2 -> wake & prompt offered (interrupt not advertised on H2!)
-    hosts.set_tier_ceiling(H2, 2)
+    hosts.set_tier_ceiling(H2, 2, actor=core.HUMAN)
     esc_blk2 = f"esc-blk2-{RUN}"
     hosts.host_escalate(H2, **sample_blocked(esc_blk2, agent="scribe2"))
     blk2_listed = [e for e in hosts.list_escalations(host=H2) if e["escalation_id"] == esc_blk2]
@@ -651,15 +688,15 @@ async def main():
 
     expect_host_error(
         "generic blocked card 'prompt' without --text is refused",
-        lambda: hosts.answer_escalation(esc_blk2, option="prompt"),
+        lambda: answer(esc_blk2, option="prompt"),
         code="bad_request",
     )
     expect_host_error(
         "generic blocked card 'interrupt' not advertised on H2 is refused with unsupported_action",
-        lambda: hosts.answer_escalation(esc_blk2, option="interrupt"),
+        lambda: answer(esc_blk2, option="interrupt"),
         code="unsupported_action",
     )
-    ans_prompt = hosts.answer_escalation(esc_blk2, option="prompt", text="Continue with step 2.")
+    ans_prompt = answer(esc_blk2, option="prompt", text="Continue with step 2.")
     check("generic blocked card 'prompt' queues real agent.prompt (tier 2) with escalation_id",
           ans_prompt["action"] == "agent.prompt"
           and ans_prompt["command"]["tier"] == 2
@@ -682,10 +719,10 @@ async def main():
     hosts.host_escalate(H3, **sample_question(esc_dup, agent="a3"))
     expect_host_error(
         "ambiguous escalation_id across hosts requires --host",
-        lambda: hosts.answer_escalation(esc_dup, option="yes"),
+        lambda: answer(esc_dup, option="yes"),
         code="bad_request",
     )
-    ans_h3 = hosts.answer_escalation(esc_dup, host=H3, option="yes")
+    ans_h3 = answer(esc_dup, host=H3, option="yes")
     check("passing host resolves ambiguous escalation_id",
           ans_h3["host"] == H3 and ans_h3["command"]["host"] == H3, ans_h3)
 
@@ -698,7 +735,7 @@ async def main():
             "WHERE host=? AND escalation_id=?", (H3, esc_stale))
     expect_host_error(
         "escalation with mismatched invite_hash refuses answer with stale_escalation",
-        lambda: hosts.answer_escalation(esc_stale, host=H3, option="yes"),
+        lambda: answer(esc_stale, host=H3, option="yes"),
         code="stale_escalation",
     )
     before_stale_hb = len(alerts_bodies())
@@ -788,12 +825,12 @@ async def main():
           inv_rows)
     expect_host_error(
         "answering a card whose hosts row is gone returns stale_escalation",
-        lambda: hosts.answer_escalation(esc_g, host=Hg, option="yes"),
+        lambda: answer(esc_g, host=Hg, option="yes"),
         code="stale_escalation",
     )
     expect_host_error(
         "answering a card whose invite is gone returns stale_escalation",
-        lambda: hosts.answer_escalation(esc_i, host=Hi, option="yes"),
+        lambda: answer(esc_i, host=Hi, option="yes"),
         code="stale_escalation",
     )
     before_inv_hb = len(alerts_bodies())

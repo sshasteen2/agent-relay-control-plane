@@ -99,17 +99,27 @@ def _rows(cur) -> list[dict]:
 
 # ---------------------------------------------------------------- brief
 
-def _read(path: Path | str | None) -> str:
+def _read(path: Path | str | None, label: str) -> str:
+    """UTF-8 text, with a leading BOM removed. A missing file is empty.
+
+    Anything else becomes a RelayError. `label` is the only name in that
+    message ("The brief", or the lessons file): agents see it, including
+    remote ones, so it must not include the path on this machine.
+    """
     if path and Path(path).is_file():
-        return Path(path).read_text(encoding="utf-8-sig")
+        try:
+            return Path(path).read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            raise RelayError(
+                f"{label} isn't valid UTF-8. Ask the human to save it as UTF-8.") from None
     return ""
 
 
 def brief_text() -> str:
-    text = _read(BRIEF_PATH) or (
+    text = _read(BRIEF_PATH, "The brief") or (
         "(No brief yet. The human creates it by copying brief.example.md to "
         "brief.md in the relay folder. Ask human if you need direction.)")
-    lessons = _read(LESSONS_PATH)
+    lessons = _read(LESSONS_PATH, "The lessons file (RELAY_LESSONS_PATH)")
     if lessons.strip():
         text += "\n\n---\n\n# Lessons from past work\n\n" + lessons
     return text
@@ -224,11 +234,15 @@ def propose_brief_change(agent: str, proposal: str) -> dict:
 # for agents. Identity classes and capabilities are data: no row in
 # identity_classes means class "agent", except the "human" alias, which is the
 # first "owner". Owner-class identities are reachable by anyone and may reach
-# anyone. Changing the matrix requires the 'matrix.manage' capability (seeded on
-# 'owner'); today only the local CLI holds an owner-class credential.
+# anyone. Changing the matrix requires the 'matrix.manage' capability.
+# Issuing host commands requires 'commands.issue'. Both are seeded on
+# 'owner' as rows in class_capabilities, not as a schema change: a database
+# from before either capability gains the missing rows the next time it is
+# opened, and an older relay ignores rows it doesn't know. Today only the
+# local CLI holds an owner-class credential.
 
 STRICT_STATES = ("on", "off")
-OWNER_CAPABILITIES = ("broadcast", "matrix.manage")
+OWNER_CAPABILITIES = ("broadcast", "matrix.manage", "commands.issue")
 
 
 def _setting(con, key: str) -> str | None:
