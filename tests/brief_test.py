@@ -39,13 +39,27 @@ def check(label, cond, detail=""):
         failures += 1
 
 
-def raises_utf8(label, fn, filename):
-    """RelayError naming the file and asking for UTF-8, never a decode crash."""
+def hides_layout(msg):
+    """The error names the file, not where it lives. Remote agents see it."""
+    banned = [str(TMP), str(BRIEF), str(LESSONS), str(core.BRIEF_PATH),
+              BRIEF.name, LESSONS.name]
+    if core.LESSONS_PATH:
+        banned.append(str(core.LESSONS_PATH))
+        banned.append(Path(core.LESSONS_PATH).name)
+    return not any(part and part in msg for part in banned)
+
+
+def utf8_error(msg, which):
+    return which in msg and "save it as UTF-8" in msg and hides_layout(msg)
+
+
+def raises_utf8(label, fn, which):
+    """RelayError naming which file, with no path, never a decode crash."""
     try:
         got = fn()
     except core.RelayError as e:
         msg = str(e)
-        check(label, str(filename) in msg and "save it as UTF-8" in msg, msg)
+        check(label, utf8_error(msg, which), msg)
         return msg
     except UnicodeDecodeError as e:
         check(label, False, f"UnicodeDecodeError leaked: {e}")
@@ -54,10 +68,9 @@ def raises_utf8(label, fn, filename):
     return ""
 
 
-def reports_utf8(label, result, filename):
+def reports_utf8(label, result, which):
     msg = result.get("error", "") if isinstance(result, dict) else ""
-    check(label, str(filename) in msg and "save it as UTF-8" in msg and "Traceback" not in msg,
-          result)
+    check(label, utf8_error(msg, which) and "Traceback" not in msg, result)
 
 
 def rest_call(tool, body):
@@ -136,44 +149,43 @@ try:
                                   ("bom-tester",)).fetchone()[0]
 
     BRIEF.write_bytes("Not UTF-8".encode("utf-16"))  # BOM + UTF-16, as Out-File does
-    raises_utf8("UTF-16 brief_text() asks for UTF-8", core.brief_text, BRIEF)
-    raises_utf8("UTF-16 brief_version() asks for UTF-8", core.brief_version, BRIEF)
-    raises_utf8("UTF-16 get_brief() asks for UTF-8",
-                lambda: core.get_brief("bom-tester"), BRIEF)
-    raises_utf8("UTF-16 send_message() asks for UTF-8",
-                lambda: core.send_message("bom-tester", "human", "hi"), BRIEF)
-    raises_utf8("UTF-16 claim() asks for UTF-8",
-                lambda: core.claim("bom-tester", "notes.md"), BRIEF)
-    raises_utf8("UTF-16 log_event() asks for UTF-8",
-                lambda: core.log_event("bom-tester", "note", "hi"), BRIEF)
-    raises_utf8("UTF-16 read_messages() asks for UTF-8",
-                lambda: core.read_messages("bom-tester"), BRIEF)
+    raises_utf8("UTF-16 brief_text() names the brief, not its path", core.brief_text, "The brief")
+    raises_utf8("UTF-16 brief_version() names the brief, not its path", core.brief_version, "The brief")
+    raises_utf8("UTF-16 get_brief() names the brief, not its path",
+                lambda: core.get_brief("bom-tester"), "The brief")
+    raises_utf8("UTF-16 send_message() names the brief, not its path",
+                lambda: core.send_message("bom-tester", "human", "hi"), "The brief")
+    raises_utf8("UTF-16 claim() names the brief, not its path",
+                lambda: core.claim("bom-tester", "notes.md"), "The brief")
+    raises_utf8("UTF-16 log_event() names the brief, not its path",
+                lambda: core.log_event("bom-tester", "note", "hi"), "The brief")
+    raises_utf8("UTF-16 read_messages() names the brief, not its path",
+                lambda: core.read_messages("bom-tester"), "The brief")
     with core._db() as con:
         seen_after = con.execute("SELECT brief_seen FROM agents WHERE name=?",
                                  ("bom-tester",)).fetchone()[0]
     check("a failed read does not record a new brief_seen",
           seen_after == seen_before, (seen_before, seen_after))
 
-    reports_utf8("MCP get_brief reports the UTF-8 error",
-                 server.get_brief(None, "bom-tester"), BRIEF)
-    reports_utf8("MCP send_message reports the UTF-8 error",
-                 server.send_message(None, "human", "hi", agent="bom-tester"), BRIEF)
-    reports_utf8("MCP read_messages reports the UTF-8 error",
-                 server.read_messages(None, agent="bom-tester"), BRIEF)
+    reports_utf8("MCP get_brief names the brief, not its path",
+                 server.get_brief(None, "bom-tester"), "The brief")
+    reports_utf8("MCP send_message names the brief, not its path",
+                 server.send_message(None, "human", "hi", agent="bom-tester"), "The brief")
+    reports_utf8("MCP read_messages names the brief, not its path",
+                 server.read_messages(None, agent="bom-tester"), "The brief")
     core.send_message(core.HUMAN, "bom-tester", "ping", verified=True)
-    reports_utf8("MCP wait_for_messages reports the UTF-8 error",
-                 asyncio.run(server.wait_for_messages(None, 5, "bom-tester")), BRIEF)
+    reports_utf8("MCP wait_for_messages names the brief, not its path",
+                 asyncio.run(server.wait_for_messages(None, 5, "bom-tester")), "The brief")
 
     resp = rest_call("get_brief", {"agent": "bom-tester"})
     body = json.loads(resp.body)
-    check("REST get_brief is 400, not 500, and asks for UTF-8",
-          resp.status_code == 400 and str(BRIEF) in body.get("error", "")
-          and "save it as UTF-8" in body.get("error", ""),
+    check("REST get_brief is 400, not 500, and hides the path",
+          resp.status_code == 400 and utf8_error(body.get("error", ""), "The brief"),
           (resp.status_code, body))
     resp = rest_call("send_message", {"agent": "bom-tester", "to": "human", "body": "hi"})
     body = json.loads(resp.body)
-    check("REST send_message is 400, not 500, and asks for UTF-8",
-          resp.status_code == 400 and "save it as UTF-8" in body.get("error", ""),
+    check("REST send_message is 400, not 500, and hides the path",
+          resp.status_code == 400 and utf8_error(body.get("error", ""), "The brief"),
           (resp.status_code, body))
 
     cli = subprocess.run([sys.executable, "-m", "agent_relay", "who"],
@@ -184,7 +196,8 @@ try:
           (cli.returncode, cli.stdout, cli.stderr))
 
     BRIEF.write_bytes("caf\xe9".encode("latin-1"))
-    raises_utf8("a non-UTF-16 bad encoding also asks for UTF-8", core.brief_text, BRIEF)
+    raises_utf8("a non-UTF-16 bad encoding also names the brief, not its path",
+                core.brief_text, "The brief")
 
     # Valid files keep working after a bad read, including a UTF-8 BOM and
     # the empty-brief placeholder.
@@ -208,11 +221,19 @@ try:
 
     core.LESSONS_PATH = str(LESSONS)
     LESSONS.write_bytes("A lesson".encode("utf-16"))
-    msg = raises_utf8("UTF-16 lessons file asks for UTF-8", core.brief_text, LESSONS)
-    check("a bad lessons file is named, not the brief",
-          msg and str(BRIEF) not in msg, msg)
-    reports_utf8("MCP get_brief names a bad lessons file",
-                 server.get_brief(None, "bom-tester"), LESSONS)
+    lessons_which = "The lessons file (RELAY_LESSONS_PATH)"
+    msg = raises_utf8("UTF-16 lessons file names the lessons file, not its path",
+                      core.brief_text, lessons_which)
+    check("a bad lessons file is named, not the brief or a path",
+          msg and msg.startswith(lessons_which) and "The brief" not in msg and hides_layout(msg),
+          msg)
+    reports_utf8("MCP get_brief names a bad lessons file, not its path",
+                 server.get_brief(None, "bom-tester"), lessons_which)
+    resp = rest_call("get_brief", {"agent": "bom-tester"})
+    body = json.loads(resp.body)
+    check("REST get_brief names a bad lessons file, not its path",
+          resp.status_code == 400 and utf8_error(body.get("error", ""), lessons_which),
+          (resp.status_code, body))
     core.LESSONS_PATH = str(TMP / "missing-lessons.md")
     check("a missing lessons file is still ignored",
           core.brief_text() == SAMPLE_BRIEF, repr(core.brief_text()))

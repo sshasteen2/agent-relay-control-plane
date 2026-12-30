@@ -99,27 +99,27 @@ def _rows(cur) -> list[dict]:
 
 # ---------------------------------------------------------------- brief
 
-def _read(path: Path | str | None) -> str:
+def _read(path: Path | str | None, label: str) -> str:
     """UTF-8 text, with a leading BOM removed. A missing file is empty.
 
-    Anything else (UTF-16 from PowerShell's `>` / Out-File, or another
-    encoding) becomes a RelayError instead of an uncaught decode error,
-    which REST and MCP would otherwise turn into an HTTP 500.
+    Anything else becomes a RelayError. `label` is the only name in that
+    message ("The brief", or the lessons file): agents see it, including
+    remote ones, so it must not include the path on this machine.
     """
     if path and Path(path).is_file():
         try:
             return Path(path).read_text(encoding="utf-8-sig")
         except UnicodeDecodeError:
             raise RelayError(
-                f"{path} isn't valid UTF-8. Ask the human to save it as UTF-8.") from None
+                f"{label} isn't valid UTF-8. Ask the human to save it as UTF-8.") from None
     return ""
 
 
 def brief_text() -> str:
-    text = _read(BRIEF_PATH) or (
+    text = _read(BRIEF_PATH, "The brief") or (
         "(No brief yet. The human creates it by copying brief.example.md to "
         "brief.md in the relay folder. Ask human if you need direction.)")
-    lessons = _read(LESSONS_PATH)
+    lessons = _read(LESSONS_PATH, "The lessons file (RELAY_LESSONS_PATH)")
     if lessons.strip():
         text += "\n\n---\n\n# Lessons from past work\n\n" + lessons
     return text
