@@ -1009,6 +1009,28 @@ async def main():
           and hosts.get_command(c_f2["id"])["outcome"] == "expired",
           (code, r, fetch_alerts[-1:] if fetch_alerts else None))
 
+    # 17f. That summary is committed with the batch, before the long poll returns
+    c_w1 = queue(HF, "status.get", {})
+    c_w2 = queue(HF, "status.get", {})
+    with hosts._con() as con:
+        con.execute("UPDATE host_commands SET expires_at=? WHERE id IN (?, ?)",
+                    (past, c_w1["id"], c_w2["id"]))
+    before_wait = len(alerts_about("at fetch"))
+    wait_fetch = asyncio.create_task(
+        asyncio.to_thread(http_post, f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 5}))
+    await asyncio.sleep(0.4)
+    early_alerts = alerts_about("at fetch")
+    check("fetch summary is committed before the long poll returns",
+          not wait_fetch.done()
+          and len(early_alerts) == before_wait + 1
+          and c_w1["id"] in early_alerts[-1] and c_w2["id"] in early_alerts[-1],
+          (wait_fetch.done(), early_alerts[-1:] if early_alerts else None))
+    live = queue(HF, "status.get", {})
+    code, r = await wait_fetch
+    check("long poll still delivers a command queued after that summary",
+          code == 200 and [c["id"] for c in r.get("commands", [])] == [live["id"]],
+          (code, r))
+
     # --- 18. host_result: all outcomes, idempotency, unknown fields, and bad_request errors
     for out_val in hosts.COMMAND_OUTCOMES:
         c_o = queue(HF, "status.get", {})

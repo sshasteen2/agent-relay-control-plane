@@ -1272,12 +1272,12 @@ def _invite_hash(host: str) -> str | None:
 
 
 def _claim_commands(host: str, *, touch_fetch: bool,
-                    expect_hash: str | None = None) -> tuple[list[dict], list[str]]:
+                    expect_hash: str | None = None) -> list[dict]:
     """Atomically check and claim all eligible queued commands for host.
     Re-checks expiry, invite_hash, tier_ceiling, and advertised actions inside
     BEGIN IMMEDIATE. Eligible commands move to 'delivered' (at-most-once) and
-    are returned as spec section 5 envelopes in issue order. Closed commands
-    are described for one summary alert per fetch; this function does not alert."""
+    are returned as spec section 5 envelopes in issue order. One summary alert
+    for the commands this batch closes is written in that same transaction."""
     ts = now()
     envelopes: list[dict] = []
     closed: list[str] = []
@@ -1385,18 +1385,11 @@ def _claim_commands(host: str, *, touch_fetch: bool,
                     "ts": r["issued_at"],
                     "expires_at": r["expires_at"],
                 })
-    return envelopes, closed
-
-
-def _fetch_summary(host: str, notes: list[str]) -> None:
-    """One alert for everything a single host_fetch closed. Nothing when it
-    closed nothing. The person is not at the CLI; the host is polling."""
-    if not notes:
-        return
-    noun = "command" if len(notes) == 1 else "commands"
-    with _con() as con:
-        _alert(con, f"Closed {len(notes)} queued {noun} at fetch for '{host}': "
-                    + "; ".join(notes) + ".")
+        if closed:
+            noun = "command" if len(closed) == 1 else "commands"
+            _alert(con, f"Closed {len(closed)} queued {noun} at fetch for '{host}': "
+                        + "; ".join(closed) + ".")
+    return envelopes
 
 
 def _has_queued_or_invalid(host: str, expect_hash: str | None = None) -> bool:
@@ -1442,11 +1435,8 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
         wait = 0.0 if wait_seconds <= 0 else min(float(wait_seconds), float(FETCH_MAX_SECONDS))
 
     start_hash = _invite_hash(host)
-    notes: list[str] = []
-    cmds, found = _claim_commands(host, touch_fetch=True, expect_hash=start_hash)
-    notes.extend(found)
+    cmds = _claim_commands(host, touch_fetch=True, expect_hash=start_hash)
     if cmds or wait <= 0:
-        _fetch_summary(host, notes)
         return {"v": 1, "commands": cmds}
 
     loop = asyncio.get_running_loop()
@@ -1454,14 +1444,11 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
-            _fetch_summary(host, notes)
             return {"v": 1, "commands": []}
         await asyncio.sleep(min(FETCH_POLL_INTERVAL, remaining))
         if _has_queued_or_invalid(host, start_hash):
-            cmds, found = _claim_commands(host, touch_fetch=False, expect_hash=start_hash)
-            notes.extend(found)
+            cmds = _claim_commands(host, touch_fetch=False, expect_hash=start_hash)
             if cmds:
-                _fetch_summary(host, notes)
                 return {"v": 1, "commands": cmds}
 
 
