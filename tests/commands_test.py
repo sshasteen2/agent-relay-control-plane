@@ -69,6 +69,21 @@ def alerts_about(needle):
     return [m["body"] for m in core.read_thread(hosts.ALERT_THREAD, 1000) if needle in m["body"]]
 
 
+def queue(host, action, args=None, **kw):
+    kw.setdefault("issued_by", core.HUMAN)
+    return hosts.queue_command(host, action, args, **kw)
+
+
+def ceiling(host, value, **kw):
+    kw.setdefault("actor", core.HUMAN)
+    return hosts.set_tier_ceiling(host, value, **kw)
+
+
+def cancel(cmd_id, **kw):
+    kw.setdefault("actor", core.HUMAN)
+    return hosts.cancel_command(cmd_id, **kw)
+
+
 def setup_host(name, actions=None):
     token = core.create_invite(name)
     hosts.mark_host_invite(name)
@@ -98,35 +113,104 @@ async def main():
     check("MCP tool list has no command-issuing or answering tools",
           mcp_tools.isdisjoint(forbidden), mcp_tools & forbidden)
 
-    # --- 2. Human-only, unregistered host, capability gate, ceiling gate
-    expect_host_error(
-        "non-human cannot queue_command",
+    # --- 2. commands.issue gate (no default actor), unregistered host, ceiling gate
+    def expect_type_error(label, fn):
+        try:
+            fn()
+            check(label, False, "succeeded unexpectedly")
+        except TypeError:
+            check(label, True)
+
+    expect_type_error("queue_command has no default actor",
+                      lambda: hosts.queue_command(H1, "status.get", {}))
+    expect_type_error("set_tier_ceiling has no default actor",
+                      lambda: hosts.set_tier_ceiling(H1, 1))
+    expect_type_error("cancel_command has no default actor",
+                      lambda: hosts.cancel_command("cmd_missing"))
+
+    e = expect_host_error(
+        "empty actor cannot queue_command",
+        lambda: hosts.queue_command(H1, "status.get", {}, issued_by=""),
+        code="unauthorized", status=403,
+    )
+    check("empty-actor refusal names commands.issue", e is not None and "commands.issue" in str(e), e)
+    blank = [x for x in hosts.list_audit(50)
+             if x["actor"] == "(unknown)" and x["action"] == "command_queued"
+             and x["result"] == "refused"]
+    check("empty-actor refusal is audited with no class",
+          bool(blank) and blank[-1]["actor_class"] is None
+          and "commands.issue" in (blank[-1]["detail"] or ""), blank[-1:])
+
+    e = expect_host_error(
+        "actor without commands.issue cannot queue_command",
         lambda: hosts.queue_command(H1, "status.get", {}, issued_by="agent-x"),
         code="unauthorized", status=403,
     )
-    expect_host_error(
-        "non-human cannot set_tier_ceiling",
+    check("queue refusal names commands.issue", e is not None and "commands.issue" in str(e), e)
+    e = expect_host_error(
+        "actor without commands.issue cannot set_tier_ceiling",
         lambda: hosts.set_tier_ceiling(H1, 2, actor="agent-x"),
         code="unauthorized", status=403,
     )
+    check("ceiling refusal names commands.issue", e is not None and "commands.issue" in str(e), e)
+    e = expect_host_error(
+        "actor without commands.issue cannot cancel_command",
+        lambda: hosts.cancel_command("cmd_nope", actor="agent-x"),
+        code="unauthorized", status=403,
+    )
+    check("cancel refusal names commands.issue", e is not None and "commands.issue" in str(e), e)
+    refused = [x for x in hosts.list_audit(200)
+               if x["result"] == "refused" and x["actor"] == "agent-x"
+               and "commands.issue" in (x["detail"] or "")]
+    check("commands.issue refusals are audited with actor_class 'agent'",
+          {x["action"] for x in refused} >= {"command_queued", "host_ceiling", "command_cancelled"}
+          and all(x["actor_class"] == "agent" for x in refused), refused)
+
+    owner = f"cmd-owner-{RUN}"
+    with core._db() as con:
+        con.execute("INSERT INTO identity_classes VALUES (?, 'owner')", (owner,))
+    try:
+        owned = hosts.queue_command(H1, "status.get", {}, issued_by=owner)
+        check("owner-class identity not named human can queue_command",
+              owned["state"] == "queued" and owned["issued_by"] == owner, owned)
+        raised = hosts.set_tier_ceiling(H1, 2, actor=owner)
+        check("owner-class identity not named human can set_tier_ceiling",
+              raised["tier_ceiling"] == 2, raised)
+        hosts.set_tier_ceiling(H1, 1, actor=owner)
+        gone = hosts.cancel_command(owned["id"], actor=owner)
+        check("owner-class identity not named human can cancel_command",
+              gone["state"] == "closed" and gone["reason"] == "cancelled", gone)
+    finally:
+        with core._db() as con:
+            con.execute("DELETE FROM identity_classes WHERE identity=?", (owner,))
+
+    with core._db() as con:
+        con.execute("DELETE FROM class_capabilities WHERE class='owner' "
+                    "AND capability='commands.issue'")
+    with core._db() as con:
+        caps = {r[0] for r in con.execute(
+            "SELECT capability FROM class_capabilities WHERE class='owner'")}
+    check("an existing database gains commands.issue on open",
+          "commands.issue" in caps, caps)
+
     expect_host_error(
         "unregistered host refused with unknown_host",
-        lambda: hosts.queue_command(f"no-such-{RUN}", "status.get", {}),
+        lambda: queue(f"no-such-{RUN}", "status.get", {}),
         code="unknown_host",
     )
     expect_host_error(
         "action not advertised by host refused with unsupported_action",
-        lambda: hosts.queue_command(H2, "agent.wake", {"agent": "scribe"}),
+        lambda: queue(H2, "agent.wake", {"agent": "scribe"}),
         code="unsupported_action",
     )
     expect_host_error(
         "action above default ceiling 1 refused with unauthorized",
-        lambda: hosts.queue_command(H1, "agent.wake", {"agent": "scribe"}),
+        lambda: queue(H1, "agent.wake", {"agent": "scribe"}),
         code="unauthorized", status=403,
     )
 
     # --- 3. Tier 4 ignores ceiling (works at ceiling 1), still needs agent.answer advertised
-    c_ans = hosts.queue_command(
+    c_ans = queue(
         H1, "agent.answer", {"escalation_id": "esc_1", "option": "yes"},
     )
     check("tier 4 (agent.answer) ignores ceiling 1",
@@ -134,98 +218,113 @@ async def main():
           c_ans)
     expect_host_error(
         "tier 4 still requires agent.answer to be advertised",
-        lambda: hosts.queue_command(H2, "agent.answer", {"escalation_id": "esc_1", "option": "yes"}),
+        lambda: queue(H2, "agent.answer", {"escalation_id": "esc_1", "option": "yes"}),
         code="unsupported_action",
     )
-    hosts.cancel_command(c_ans["id"])
+    cancel(c_ans["id"])
 
     # --- 4. Action & argument validation against spec §5 table
-    hosts.set_tier_ceiling(H1, 3)
+    ceiling(H1, 3)
 
     expect_host_error(
         "unknown action refused with bad_request",
-        lambda: hosts.queue_command(H1, "agent.reboot", {"agent": "scribe"}),
+        lambda: queue(H1, "agent.reboot", {"agent": "scribe"}),
         code="bad_request",
     )
     expect_host_error(
         "status.get refuses unexpected args",
-        lambda: hosts.queue_command(H1, "status.get", {"agent": "scribe"}),
+        lambda: queue(H1, "status.get", {"agent": "scribe"}),
         code="bad_request",
     )
     expect_host_error(
         "agent.wake requires agent",
-        lambda: hosts.queue_command(H1, "agent.wake", {}),
+        lambda: queue(H1, "agent.wake", {}),
         code="bad_request",
     )
     expect_host_error(
         "agent.wake refuses extra keys",
-        lambda: hosts.queue_command(H1, "agent.wake", {"agent": "scribe", "extra": 1}),
+        lambda: queue(H1, "agent.wake", {"agent": "scribe", "extra": 1}),
         code="bad_request",
     )
     expect_host_error(
         "agent.prompt requires text",
-        lambda: hosts.queue_command(H1, "agent.prompt", {"agent": "scribe"}),
+        lambda: queue(H1, "agent.prompt", {"agent": "scribe"}),
         code="bad_request",
     )
     expect_host_error(
         "agent.prompt refuses bool timeout_s",
-        lambda: hosts.queue_command(H1, "agent.prompt",
+        lambda: queue(H1, "agent.prompt",
                                     {"agent": "scribe", "text": "hi", "timeout_s": True}),
         code="bad_request",
     )
     expect_host_error(
-        "agent.prompt refuses non-positive timeout_s",
-        lambda: hosts.queue_command(H1, "agent.prompt",
+        "agent.prompt refuses timeout_s below 1",
+        lambda: queue(H1, "agent.prompt",
                                     {"agent": "scribe", "text": "hi", "timeout_s": 0}),
         code="bad_request",
     )
     expect_host_error(
+        "agent.prompt refuses timeout_s above 3600",
+        lambda: queue(H1, "agent.prompt",
+                                    {"agent": "scribe", "text": "hi", "timeout_s": 3601}),
+        code="bad_request",
+    )
+    c_timeout = queue(H1, "agent.prompt",
+                      {"agent": "scribe", "text": "hi", "timeout_s": 3600})
+    c_timeout_min = queue(H1, "agent.prompt",
+                          {"agent": "scribe", "text": "hi", "timeout_s": 1})
+    check("agent.prompt accepts timeout_s at 1 and 3600",
+          c_timeout["args"]["timeout_s"] == 3600
+          and c_timeout_min["args"]["timeout_s"] == 1)
+    cancel(c_timeout["id"])
+    cancel(c_timeout_min["id"])
+    expect_host_error(
         "agent.start refuses invalid mode",
-        lambda: hosts.queue_command(H1, "agent.start",
+        lambda: queue(H1, "agent.start",
                                     {"agent": "a", "harness": "claude", "mode": "daemon"}),
         code="bad_request",
     )
     expect_host_error(
         "agent.start refuses non-string args list",
-        lambda: hosts.queue_command(H1, "agent.start",
+        lambda: queue(H1, "agent.start",
                                     {"agent": "a", "harness": "claude", "mode": "resident",
                                      "args": [1, 2]}),
         code="bad_request",
     )
     expect_host_error(
         "agent.answer requires option or text",
-        lambda: hosts.queue_command(H1, "agent.answer", {"escalation_id": "esc_2"}),
+        lambda: queue(H1, "agent.answer", {"escalation_id": "esc_2"}),
         code="bad_request",
     )
     expect_host_error(
         "agent.answer refuses invalid option id chars",
-        lambda: hosts.queue_command(H1, "agent.answer",
+        lambda: queue(H1, "agent.answer",
                                     {"escalation_id": "esc_2", "option": "Bad Option!"}),
         code="bad_request",
     )
     expect_host_error(
         "agent.answer refuses text over 2000 chars",
-        lambda: hosts.queue_command(H1, "agent.answer",
+        lambda: queue(H1, "agent.answer",
                                     {"escalation_id": "esc_2", "text": "x" * 2001}),
         code="bad_request",
     )
     expect_host_error(
         "agent.answer refuses escalation_id over 128 chars",
-        lambda: hosts.queue_command(H1, "agent.answer",
+        lambda: queue(H1, "agent.answer",
                                     {"escalation_id": "e" * 129, "option": "yes"}),
         code="bad_request",
     )
 
     # Valid commands across all tiers
-    c_s = hosts.queue_command(H1, "status.get", {})
-    c_w = hosts.queue_command(H1, "agent.wake", {"agent": "scribe"})
-    c_p = hosts.queue_command(H1, "agent.prompt",
+    c_s = queue(H1, "status.get", {})
+    c_w = queue(H1, "agent.wake", {"agent": "scribe"})
+    c_p = queue(H1, "agent.prompt",
                               {"agent": "scribe", "text": "run tests", "timeout_s": 30})
-    c_i = hosts.queue_command(H1, "agent.interrupt", {"agent": "scribe"})
-    c_st = hosts.queue_command(H1, "agent.start",
+    c_i = queue(H1, "agent.interrupt", {"agent": "scribe"})
+    c_st = queue(H1, "agent.start",
                                {"agent": "worker", "harness": "claude-code",
                                 "mode": "resident", "cwd": "/tmp", "args": ["--fast"]})
-    c_sp = hosts.queue_command(H1, "agent.stop", {"agent": "worker"})
+    c_sp = queue(H1, "agent.stop", {"agent": "worker"})
     check("all spec actions queue with expected tiers",
           (c_s["tier"], c_w["tier"], c_p["tier"], c_i["tier"], c_st["tier"], c_sp["tier"])
           == (1, 2, 2, 2, 3, 3))
@@ -237,27 +336,68 @@ async def main():
               "cwd": "/tmp", "args": ["--fast"]})
 
     # --- 5. agent.prompt 8 KB UTF-8 byte cap (refused, never truncated)
-    c_8k = hosts.queue_command(H1, "agent.prompt", {"agent": "scribe", "text": "a" * 8192})
+    c_8k = queue(H1, "agent.prompt", {"agent": "scribe", "text": "a" * 8192})
     check("agent.prompt accepts exactly 8192 UTF-8 bytes", len(c_8k["args"]["text"]) == 8192)
     expect_host_error(
         "agent.prompt refuses 8193 ASCII bytes",
-        lambda: hosts.queue_command(H1, "agent.prompt", {"agent": "scribe", "text": "a" * 8193}),
+        lambda: queue(H1, "agent.prompt", {"agent": "scribe", "text": "a" * 8193}),
         code="bad_request",
     )
     # 2049 4-byte emoji = 8196 UTF-8 bytes (< 8192 chars, > 8192 bytes)
     expect_host_error(
         "agent.prompt counts UTF-8 bytes, not characters",
-        lambda: hosts.queue_command(H1, "agent.prompt", {"agent": "scribe", "text": "\U0001f680" * 2049}),
+        lambda: queue(H1, "agent.prompt", {"agent": "scribe", "text": "\U0001f680" * 2049}),
+        code="bad_request",
+    )
+
+    # --- 5b. agent / harness / agent.start args caps (refused, never truncated)
+    c_name = queue(H1, "agent.wake", {"agent": "a" * 80})
+    check("agent of 80 UTF-8 bytes is accepted", c_name["args"]["agent"] == "a" * 80)
+    cancel(c_name["id"])
+    expect_host_error(
+        "agent of 81 UTF-8 bytes is refused",
+        lambda: queue(H1, "agent.wake", {"agent": "a" * 81}),
+        code="bad_request",
+    )
+    expect_host_error(
+        "agent is capped in UTF-8 bytes, not characters",
+        lambda: queue(H1, "agent.wake", {"agent": "é" * 41}),
+        code="bad_request",
+    )
+    started = queue(H1, "agent.start",
+                    {"agent": "w", "harness": "h" * 80, "mode": "oneshot",
+                     "args": ["x" * 1024] * 50})
+    check("harness of 80 bytes and 50 args of 1024 bytes are accepted",
+          started["args"]["harness"] == "h" * 80 and len(started["args"]["args"]) == 50)
+    cancel(started["id"])
+    expect_host_error(
+        "harness of 81 UTF-8 bytes is refused",
+        lambda: queue(H1, "agent.start",
+                      {"agent": "w", "harness": "h" * 81, "mode": "oneshot"}),
+        code="bad_request",
+    )
+    expect_host_error(
+        "agent.start refuses a 51st arg",
+        lambda: queue(H1, "agent.start",
+                      {"agent": "w", "harness": "claude", "mode": "oneshot",
+                       "args": ["x"] * 51}),
+        code="bad_request",
+    )
+    expect_host_error(
+        "agent.start refuses an arg over 1024 UTF-8 bytes",
+        lambda: queue(H1, "agent.start",
+                      {"agent": "w", "harness": "claude", "mode": "oneshot",
+                       "args": ["y" * 1025]}),
         code="bad_request",
     )
 
     # --- 6. Ceiling validation (1-3) and lowering rejects queued commands above it
-    expect_host_error("ceiling 0 refused", lambda: hosts.set_tier_ceiling(H1, 0), code="bad_request")
-    expect_host_error("ceiling 4 refused", lambda: hosts.set_tier_ceiling(H1, 4), code="bad_request")
-    expect_host_error("ceiling bool refused", lambda: hosts.set_tier_ceiling(H1, True), code="bad_request")
+    expect_host_error("ceiling 0 refused", lambda: ceiling(H1, 0), code="bad_request")
+    expect_host_error("ceiling 4 refused", lambda: ceiling(H1, 4), code="bad_request")
+    expect_host_error("ceiling bool refused", lambda: ceiling(H1, True), code="bad_request")
 
-    c_t4 = hosts.queue_command(H1, "agent.answer", {"escalation_id": "esc_keep", "option": "ok"})
-    lower_res = hosts.set_tier_ceiling(H1, 1)
+    c_t4 = queue(H1, "agent.answer", {"escalation_id": "esc_keep", "option": "ok"})
+    lower_res = ceiling(H1, 1)
     check("lowering ceiling to 1 rejects queued tier 2 & 3 commands",
           set(lower_res["rejected_commands"]) == {c_w["id"], c_p["id"], c_i["id"], c_st["id"], c_sp["id"], c_8k["id"]},
           lower_res)
@@ -268,21 +408,21 @@ async def main():
     check("rejected command has outcome=rejected reason=ceiling_lowered",
           hosts.get_command(c_w["id"])["outcome"] == "rejected"
           and hosts.get_command(c_w["id"])["reason"] == "ceiling_lowered")
-    check("lowering ceiling alerts the human",
-          any(c_w["id"] in a and "ceiling lowered" in a for a in alerts_about(H1)))
+    check("lowering ceiling sends no alert",
+          not any(c_w["id"] in a for a in alerts_about(c_w["id"])))
     check("host_ceiling audited with human actor_class",
           any(e["actor"] == "human" and e["actor_class"] == "human"
               and e["action"] == "host_ceiling" and e["target"] == H1
               for e in hosts.list_audit(500)))
 
     # --- 7. Cancel works only on queued commands
-    cancelled = hosts.cancel_command(c_t4["id"])
+    cancelled = cancel(c_t4["id"])
     check("cancel closes queued command as rejected/cancelled",
           cancelled["state"] == "closed" and cancelled["outcome"] == "rejected"
           and cancelled["reason"] == "cancelled", cancelled)
     expect_host_error(
         "cancelling already-closed command refused",
-        lambda: hosts.cancel_command(c_t4["id"]),
+        lambda: cancel(c_t4["id"]),
         code="bad_request",
     )
     # Mark c_s delivered directly in DB to verify delivered commands can't be cancelled
@@ -291,18 +431,21 @@ async def main():
                     (core.now(), c_s["id"]))
     expect_host_error(
         "cancelling delivered command refused",
-        lambda: hosts.cancel_command(c_s["id"]),
+        lambda: cancel(c_s["id"]),
         code="bad_request",
     )
     expect_host_error(
-        "non-human cannot cancel_command",
-        lambda: hosts.cancel_command(c_s["id"], actor="agent-x"),
+        "actor without commands.issue cannot cancel a real command",
+        lambda: cancel(c_s["id"], actor="agent-x"),
         code="unauthorized", status=403,
     )
+    check("a capability refusal leaves the command delivered",
+          hosts.get_command(c_s["id"])["state"] == "delivered")
 
     # --- 8. Expiry: --expires capped at TTL, and watchdog expire_commands
-    c_short = hosts.queue_command(H1, "status.get", {}, expires_in=60)
-    c_long = hosts.queue_command(H1, "status.get", {}, expires_in=hosts.COMMAND_TTL_SECONDS * 10)
+    c_short = queue(H1, "status.get", {}, expires_in=60)
+    c_short2 = queue(H1, "status.get", {}, expires_in=30)
+    c_long = queue(H1, "status.get", {}, expires_in=hosts.COMMAND_TTL_SECONDS * 10)
     dt_short = datetime.fromisoformat(c_short["expires_at"]) - datetime.fromisoformat(c_short["issued_at"])
     dt_long = datetime.fromisoformat(c_long["expires_at"]) - datetime.fromisoformat(c_long["issued_at"])
     check("shorter expires_in honored", dt_short == timedelta(seconds=60), dt_short)
@@ -310,43 +453,52 @@ async def main():
           dt_long == timedelta(seconds=hosts.COMMAND_TTL_SECONDS), dt_long)
     expect_host_error(
         "non-positive expires_in refused",
-        lambda: hosts.queue_command(H1, "status.get", {}, expires_in=0),
+        lambda: queue(H1, "status.get", {}, expires_in=0),
         code="bad_request",
     )
-    # Expire c_short by passing a future timestamp to expire_commands
+    # Expire both short commands in one sweep; c_long is still in the future.
     future_ts = (datetime.fromisoformat(c_short["expires_at"]) + timedelta(seconds=1)).isoformat(timespec="seconds")
+    alerts_before = len(alerts_about("expired before delivery"))
     expired = hosts.expire_commands(now_ts=future_ts)
-    check("expire_commands closes overdue queued command as expired",
-          c_short["id"] in expired and c_long["id"] not in expired, expired)
+    check("expire_commands closes overdue queued commands as expired",
+          c_short["id"] in expired and c_short2["id"] in expired and c_long["id"] not in expired,
+          expired)
     c_short_after = hosts.get_command(c_short["id"])
     check("expired command has state=closed outcome=expired",
           c_short_after["state"] == "closed" and c_short_after["outcome"] == "expired",
           c_short_after)
-    check("expired command alerts human",
-          any(c_short["id"] in a and "expired" in a for a in alerts_about(H1)))
-    hosts.cancel_command(c_long["id"])
+    expiry_alerts = alerts_about("expired before delivery")
+    check("expiry sends one summary alert per sweep",
+          len(expiry_alerts) == alerts_before + 1, expiry_alerts[-2:])
+    check("expiry summary names each command and is audited per row",
+          c_short["id"] in expiry_alerts[-1] and c_short2["id"] in expiry_alerts[-1]
+          and sum(1 for e in hosts.list_audit(50)
+                  if e["action"] == "command_expired" and e["detail"]
+                  and (c_short["id"] in e["detail"] or c_short2["id"] in e["detail"])) >= 2,
+          expiry_alerts[-1])
+    cancel(c_long["id"])
 
     # --- 9. 100 queued commands per host cap
-    queued_ids = [hosts.queue_command(H2, "status.get", {})["id"] for _ in range(100)]
+    queued_ids = [queue(H2, "status.get", {})["id"] for _ in range(100)]
     check("100 queued commands allowed for one host", len(queued_ids) == 100)
     expect_host_error(
         "101st queued command for same host refused with rate_limited (429)",
-        lambda: hosts.queue_command(H2, "status.get", {}),
+        lambda: queue(H2, "status.get", {}),
         code="rate_limited", status=429,
     )
     # Another host still has its own quota
-    c_other = hosts.queue_command(H1, "status.get", {})
+    c_other = queue(H1, "status.get", {})
     check("100-command cap is per-host", c_other["state"] == "queued")
-    hosts.cancel_command(c_other["id"])
+    cancel(c_other["id"])
     # Cancelling one on H2 frees a slot
-    hosts.cancel_command(queued_ids[0])
-    c_101 = hosts.queue_command(H2, "status.get", {})
+    cancel(queued_ids[0])
+    c_101 = queue(H2, "status.get", {})
     check("cancelling one queued command frees a slot", c_101["state"] == "queued")
 
     # --- 10. Revoke, re-invite, and forget sweeps
     # 10a. Re-invite (mark_host_invite) on H1: c_s is delivered, queue one more + open escalation
-    hosts.set_tier_ceiling(H1, 3)
-    c_reinv = hosts.queue_command(H1, "agent.wake", {"agent": "scribe"})
+    ceiling(H1, 3)
+    c_reinv = queue(H1, "agent.wake", {"agent": "scribe"})
     with hosts._con() as con:
         con.execute(
             """INSERT INTO host_escalations (
@@ -354,13 +506,16 @@ async def main():
                VALUES (?,?,?,?,?,?,?,?)""",
             (H1, "esc_reinv", core._hash(t1), "scribe", "question", "proceed?", "[]", core.now()))
     core.create_invite(H1)
-    hosts.mark_host_invite(H1)
+    reinvited = hosts.mark_host_invite(H1)
     check("re-invite rejects queued command with invite_replaced",
           hosts.get_command(c_reinv["id"])["outcome"] == "rejected"
-          and hosts.get_command(c_reinv["id"])["reason"] == "invite_replaced")
-    check("re-invite closes delivered command as failed with alert",
+          and hosts.get_command(c_reinv["id"])["reason"] == "invite_replaced"
+          and c_reinv["id"] in [c["id"] for c in reinvited["rejected"]])
+    check("re-invite closes delivered command as failed without an alert",
           hosts.get_command(c_s["id"])["outcome"] == "failed"
-          and any(c_s["id"] in a and "failed" in a for a in alerts_about(H1)))
+          and any(c["id"] == c_s["id"] and "may have run" in c["detail"]
+                  for c in reinvited["failed"])
+          and not any(c_s["id"] in a for a in alerts_about(c_s["id"])))
     with hosts._con() as con:
         esc = con.execute("SELECT closed_at, close_reason FROM host_escalations "
                           "WHERE host=? AND escalation_id=?", (H1, "esc_reinv")).fetchone()
@@ -371,9 +526,14 @@ async def main():
     check("re-invite resets tier_ceiling to 1", h1_after["tier_ceiling"] == 1, h1_after["tier_ceiling"])
 
     # 10b. Revoke (unmark_host_invite) on H2 (which has 100 queued commands)
-    hosts.set_tier_ceiling(H2, 2)
-    hosts.unmark_host_invite(H2)
+    ceiling(H2, 2)
+    alerts_before = len(core.read_thread(hosts.ALERT_THREAD, 500))
+    revoked = hosts.unmark_host_invite(H2)
     core.revoke_invite(H2)
+    check("revoke closes the queue without an alert",
+          len(revoked["rejected"]) == 100
+          and len(core.read_thread(hosts.ALERT_THREAD, 500)) == alerts_before,
+          len(revoked["rejected"]))
     check("revoke rejects all queued commands on host",
           len(hosts.list_commands(host=H2, open_only=True, limit=200)) == 0
           and hosts.get_command(c_101["id"])["outcome"] == "rejected"
@@ -382,17 +542,19 @@ async def main():
     check("revoke resets tier_ceiling to 1", h2_after["tier_ceiling"] == 1, h2_after["tier_ceiling"])
     expect_host_error(
         "queuing on revoked host refused",
-        lambda: hosts.queue_command(H2, "status.get", {}),
+        lambda: queue(H2, "status.get", {}),
         code="unauthorized", status=403,
     )
 
     # 10c. Forget host on H3
-    hosts.set_tier_ceiling(H3, 2)
-    c_fgt = hosts.queue_command(H3, "agent.wake", {"agent": "scribe"})
-    hosts.forget_host(H3)
-    check("forget_host rejects queued commands with host_forgotten",
-          hosts.get_command(c_fgt["id"])["outcome"] == "rejected"
-          and hosts.get_command(c_fgt["id"])["reason"] == "host_forgotten")
+    ceiling(H3, 2)
+    c_fgt = queue(H3, "agent.wake", {"agent": "scribe"})
+    forgotten = hosts.forget_host(H3)
+    check("forget_host rejects queued commands with host_forgotten and no alert",
+          forgotten["forgotten"]
+          and c_fgt["id"] in [c["id"] for c in forgotten["rejected"]]
+          and hosts.get_command(c_fgt["id"])["reason"] == "host_forgotten"
+          and not any(c_fgt["id"] in a for a in alerts_about(c_fgt["id"])))
 
     # --- 11. CLI commands (host-ceiling, command, commands, cancel, warning on never-fetched)
     r = cli("host-ceiling", H1, "2")
@@ -424,8 +586,50 @@ async def main():
     low_id = r.stdout.split()[1]
     r = cli("host-ceiling", H1, "1")
     check("CLI host-ceiling lowering prints each closed command (id, action, agent)",
-          r.returncode == 0 and f"{low_id}  agent.wake  scribe" in r.stdout,
+          r.returncode == 0 and f"{low_id}  agent.wake  scribe" in r.stdout
+          and "[alert" not in r.stdout and "[alert" not in r.stderr,
           (r.returncode, r.stdout, r.stderr))
+    check("CLI host-ceiling lowering sends no alert",
+          not any(low_id in a for a in alerts_about(low_id)))
+
+    r = cli("host-ceiling", H1, "2")
+    r = cli("command", H1, "agent.wake", "--agent", "scribe")
+    inv_id = r.stdout.split()[1]
+    r = cli("invite", H1, "--host")
+    check("CLI re-invite prints the queued command it closed",
+          r.returncode == 0 and inv_id in r.stdout and "agent.wake" in r.stdout
+          and "scribe" in r.stdout and "[alert" not in r.stdout,
+          (r.returncode, r.stdout, r.stderr))
+    check("CLI re-invite sends no alert", not any(inv_id in a for a in alerts_about(inv_id)))
+
+    r = cli("host-ceiling", H1, "2")
+    r = cli("command", H1, "agent.wake", "--agent", "scribe")
+    rev_q = r.stdout.split()[1]
+    r = cli("command", H1, "status.get")
+    rev_d = r.stdout.split()[1]
+    with hosts._con() as con:
+        con.execute("UPDATE host_commands SET state='delivered', delivered_at=? WHERE id=?",
+                    (core.now(), rev_d))
+    r = cli("revoke", H1)
+    check("CLI revoke prints closed commands, including that a delivered action may have run",
+          r.returncode == 0 and rev_q in r.stdout and rev_d in r.stdout
+          and "the action may have run" in r.stdout
+          and "[alert" not in r.stdout and "[alert" not in r.stderr,
+          (r.returncode, r.stdout, r.stderr))
+    check("CLI revoke sends no alert",
+          not any(rev_q in a or rev_d in a for a in alerts_about(H1)))
+
+    hf = f"cmd-hf-{RUN}"
+    setup_host(hf, ["agent.wake"])
+    ceiling(hf, 2)
+    c_hf = queue(hf, "agent.wake", {"agent": "scribe"})
+    r = cli("forget-host", hf)
+    check("CLI forget-host prints the queued command it closed",
+          r.returncode == 0 and c_hf["id"] in r.stdout and "agent.wake" in r.stdout
+          and "scribe" in r.stdout and "[alert" not in r.stdout,
+          (r.returncode, r.stdout, r.stderr))
+    check("CLI forget-host sends no alert",
+          not any(c_hf["id"] in a for a in alerts_about(c_hf["id"])))
 
     # --- 12. No per-connection write on _con() / expire_commands() when nothing is due,
     #         and named-column INSERT safety (dummy column on host_commands)
@@ -448,7 +652,7 @@ async def main():
             # Sabotage check: adding a dummy column must not break named-column INSERTs
             with hosts._con() as con:
                 con.execute("ALTER TABLE host_commands ADD COLUMN dummy_extra TEXT")
-            c_dummy = hosts.queue_command("iso-host", "status.get", {})
+            c_dummy = queue("iso-host", "status.get", {})
             check("queue_command uses named columns (survives extra column on host_commands)",
                   c_dummy["state"] == "queued")
         finally:

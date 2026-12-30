@@ -115,11 +115,12 @@ reshaping tables (#8):
 - `identity_classes`: no row means class `agent`, except the `human` alias,
   which is the first `owner`. Owner-class identities are reachable by anyone and
   may message anyone.
-- `class_capabilities` and `identity_capabilities`: `owner` has `broadcast` and
-  `matrix.manage`, and `relay allow a --broadcast` gives `broadcast` to one
-  identity. Phase 1 enforces `broadcast` and `matrix.manage`. Claiming files,
-  proposing brief changes, and answering escalations are planned capabilities,
-  not enforced yet.
+- `class_capabilities` and `identity_capabilities`: `owner` has `broadcast`,
+  `matrix.manage`, and `commands.issue` (queue a host command, set a tier
+  ceiling, cancel, and answer an escalation). `relay allow a --broadcast`
+  gives `broadcast` to one identity. Phase 1 enforces `broadcast`,
+  `matrix.manage`, and `commands.issue`. Claiming files and proposing brief
+  changes are planned capabilities, not enforced yet.
 
 ## The core audit
 
@@ -138,12 +139,15 @@ these rows alongside the hub's, marked `(matrix)`.
   fits the transparent, human-supervised model; a `read` capability is where
   scoping it would go.
 - Per-thread grants, non-CLI owner credentials (owner keys / web UI),
-  viewer-class humans, A2A identities, and capabilities other than `broadcast`
-  and `matrix.manage`.
+  viewer-class humans, A2A identities, and capabilities other than `broadcast`,
+  `matrix.manage`, and `commands.issue`.
 
 ## Rollback
 
 The matrix only adds tables, so an older relay still runs on the database. But
 an older relay doesn't know about strict mode, so **it doesn't enforce the
 matrix**: it fails open until the relay is upgraded again. Grants and settings
-are kept, and apply again after the upgrade.
+are kept, and apply again after the upgrade. `commands.issue` is another row
+in `class_capabilities`, seeded the same way as `matrix.manage`. An older
+relay ignores it, and a database from before it was added gains the row the
+next time this relay opens it.

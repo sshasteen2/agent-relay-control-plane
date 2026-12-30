@@ -236,7 +236,7 @@ check("current hub: list_hosts shows both hosts", {"old-host", host} <= set(list
 with hosts._con() as con:
     made = con.execute("SELECT COUNT(*) FROM host_agent_meta WHERE host=?", (host,)).fetchone()[0]
 check("current hub: heartbeat writes the agent's meta row", made == 1, made)
-check("current hub: forget_host works", hosts.forget_host(host))
+check("current hub: forget_host works", hosts.forget_host(host)["forgotten"])
 with hosts._con() as con:
     left = con.execute("SELECT COUNT(*) FROM host_agent_meta WHERE host=?", (host,)).fetchone()[0]
 check("forget_host also clears the host's meta rows", left == 0, left)
@@ -370,7 +370,8 @@ with hosts._con() as con:
     check("a replaced database file is migrated again",
           hosts._version(con) == hosts.SCHEMA_VERSION
           and "since" in columns(con, "host_agent_meta"))
-check("forget_host works on the replaced database", hosts.forget_host("nobody") is False)
+check("forget_host works on the replaced database",
+      hosts.forget_host("nobody")["forgotten"] is False)
 
 # ---- 6. A brand-new database, migrated by several processes' worth of connections at once.
 fresh = TMP / "fresh.db"

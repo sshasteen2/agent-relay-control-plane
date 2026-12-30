@@ -86,8 +86,8 @@ every mode.
 
 **Identity classes and capabilities are data.** No new code treats "the human" as
 a singleton: it's the first `owner`-class identity. Reachability is the pair
-matrix; capabilities are separate, and phase 1 enforces `broadcast` and
-`matrix.manage`.
+matrix; capabilities are separate, and phase 1 enforces `broadcast`,
+`matrix.manage`, and `commands.issue` (issuing host commands).
 
 **The core keeps its own audit** of grants, revocations, strict-mode changes,
 carry-overs and refusals, not every allowed message.
