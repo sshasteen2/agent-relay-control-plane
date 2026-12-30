@@ -341,7 +341,7 @@ async def main():
     for name in (H3, H4):
         hosts.forget_host(name)
     for name in (H1, H2):
-        check(f"forget-host works ({name[:6]})", hosts.forget_host(name))
+        check(f"forget-host works ({name[:6]})", hosts.forget_host(name)["forgotten"])
     check("forgotten hosts leave the status view", not host(H1) and not host(H2))
     check("forgotten hosts lose their host invite",
           not hosts.is_host_invite(H1) and not hosts.is_host_invite(H2))
