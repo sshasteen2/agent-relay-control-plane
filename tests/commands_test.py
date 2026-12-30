@@ -199,6 +199,13 @@ async def main():
         gone = cancel(owned["id"], actor=owner)
         check("owner-class identity not named human can cancel_command",
               gone["state"] == "closed" and gone["reason"] == "cancelled", gone)
+        issued = [e for e in hosts.list_audit(50)
+                  if e["actor"] == owner and e["result"] != "refused"]
+        check("a non-human owner is audited as human, not agent",
+              {e["action"] for e in issued} >= {"command_queued", "host_ceiling", "command_cancelled"}
+              and all(e["actor_class"] == "human" for e in issued
+                      if e["action"] in {"command_queued", "host_ceiling", "command_cancelled"}),
+              issued)
     finally:
         with core._db() as con:
             con.execute("DELETE FROM identity_classes WHERE identity=?", (owner,))
@@ -292,11 +299,22 @@ async def main():
                       {"agent": "scribe", "text": "hi", "timeout_s": 3600})
     c_timeout_min = queue(H1, "agent.prompt",
                           {"agent": "scribe", "text": "hi", "timeout_s": 1})
-    check("agent.prompt accepts timeout_s at 1 and 3600",
+    c_timeout_whole = queue(H1, "agent.prompt",
+                            {"agent": "scribe", "text": "hi", "timeout_s": 30.0})
+    check("agent.prompt accepts timeout_s at 1 and 3600, and stores a whole float as an int",
           c_timeout["args"]["timeout_s"] == 3600
-          and c_timeout_min["args"]["timeout_s"] == 1)
+          and c_timeout_min["args"]["timeout_s"] == 1
+          and c_timeout_whole["args"]["timeout_s"] == 30
+          and type(c_timeout_whole["args"]["timeout_s"]) is int)
     cancel(c_timeout["id"])
     cancel(c_timeout_min["id"])
+    cancel(c_timeout_whole["id"])
+    expect_host_error(
+        "agent.prompt refuses a fractional timeout_s",
+        lambda: queue(H1, "agent.prompt",
+                      {"agent": "scribe", "text": "hi", "timeout_s": 1.5}),
+        code="bad_request",
+    )
     expect_host_error(
         "agent.start refuses invalid mode",
         lambda: queue(H1, "agent.start",
@@ -369,28 +387,24 @@ async def main():
         code="bad_request",
     )
 
-    # --- 5b. agent / harness / agent.start args caps (refused, never truncated)
-    c_name = queue(H1, "agent.wake", {"agent": "a" * 80})
-    check("agent of 80 UTF-8 bytes is accepted", c_name["args"]["agent"] == "a" * 80)
+    # --- 5b. agent / harness (80 characters) and agent.start args (1024 bytes)
+    c_name = queue(H1, "agent.wake", {"agent": "é" * 80})
+    check("agent of 80 characters is accepted, including non-ASCII",
+          c_name["args"]["agent"] == "é" * 80)
     cancel(c_name["id"])
     expect_host_error(
-        "agent of 81 UTF-8 bytes is refused",
+        "agent of 81 characters is refused",
         lambda: queue(H1, "agent.wake", {"agent": "a" * 81}),
-        code="bad_request",
-    )
-    expect_host_error(
-        "agent is capped in UTF-8 bytes, not characters",
-        lambda: queue(H1, "agent.wake", {"agent": "é" * 41}),
         code="bad_request",
     )
     started = queue(H1, "agent.start",
                     {"agent": "w", "harness": "h" * 80, "mode": "oneshot",
                      "args": ["x" * 1024] * 50})
-    check("harness of 80 bytes and 50 args of 1024 bytes are accepted",
+    check("harness of 80 characters and 50 args of 1024 bytes are accepted",
           started["args"]["harness"] == "h" * 80 and len(started["args"]["args"]) == 50)
     cancel(started["id"])
     expect_host_error(
-        "harness of 81 UTF-8 bytes is refused",
+        "harness of 81 characters is refused",
         lambda: queue(H1, "agent.start",
                       {"agent": "w", "harness": "h" * 81, "mode": "oneshot"}),
         code="bad_request",
@@ -649,6 +663,18 @@ async def main():
           (r.returncode, r.stdout, r.stderr))
     check("CLI forget-host sends no alert",
           not any(c_hf["id"] in a for a in alerts_about(c_hf["id"])))
+
+    ghost = f"cmd-ghost-{RUN}"
+    setup_host(ghost, ["status.get"])
+    c_ghost = queue(ghost, "status.get", {})
+    with hosts._con() as con:
+        con.execute("DELETE FROM hosts WHERE name=?", (ghost,))
+        con.execute("DELETE FROM host_invites WHERE name=?", (ghost,))
+    r = cli("forget-host", ghost)
+    check("CLI forget-host prints closures even when the host row is already gone",
+          r.returncode == 0 and "No host named" in r.stdout and c_ghost["id"] in r.stdout
+          and hosts.get_command(c_ghost["id"])["reason"] == "host_forgotten",
+          (r.returncode, r.stdout, r.stderr))
 
     # --- 12. No per-connection write on _con() / expire_commands() when nothing is due,
     #         and named-column INSERT safety (dummy column on host_commands)

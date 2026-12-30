@@ -301,11 +301,14 @@ refused with `rate_limited` and a clear message. `agent.prompt` carries
 text only, capped at 8 KB (8,192 bytes of UTF-8, a payload limit: Python
 `len(text.encode())`, Go `len(text)`) — large payloads belong in files
 the agent can read, referenced by path, not inlined into the command.
-`timeout_s`, when given, must be a number from 1 to 3600 inclusive. The
-hub refuses anything outside that range with `bad_request` and does not
-clamp it; the host clamps a value the hub accepted down to the host's
-own maximum, which may be lower. `agent` and `harness` are at most 80
-bytes of UTF-8. `agent.start`'s `args` is at most 50 strings, each at
+`timeout_s`, when given, must be a whole number of seconds from 1 to 3600
+inclusive. The hub refuses a fraction or anything outside that range with
+`bad_request` and does not clamp it, so a host can decode the value as an
+int; the host clamps a value the hub accepted down to the host's own
+maximum, which may be lower. `agent` and `harness` are at most 80
+characters (a display limit: Python `len()`, Go `utf8.RuneCountInString`),
+the same way a heartbeat stores a name, so a name the hub kept can be
+named in a command. `agent.start`'s `args` is at most 50 strings, each at
 most 1,024 bytes of UTF-8. Over any of these the hub refuses the command
 with `bad_request` and does not truncate: a shortened name would point
 at a different agent.

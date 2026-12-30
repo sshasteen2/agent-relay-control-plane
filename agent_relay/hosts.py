@@ -57,9 +57,11 @@ PROMPT_MAX_BYTES = 8192        # 8 KB UTF-8 bytes (spec section 5)
 # timeout_s is refused outside this range. The host may clamp a value the
 # hub accepted down to its own maximum, which can be lower (spec section 5).
 TIMEOUT_MIN_S, TIMEOUT_MAX_S = 1, 3600
-NAME_MAX_BYTES = 80            # agent and harness, UTF-8 bytes; refused, not cut
+# agent and harness are display names, counted in characters like a heartbeat
+# and an escalation card, so a name the hub stored can be named in a command.
+NAME_MAX_CHARS = 80
 START_ARGS_MAX_COUNT = 50
-START_ARG_MAX_BYTES = 1024
+START_ARG_MAX_BYTES = 1024     # agent.start arg values, UTF-8 bytes; refused, not cut
 ESCALATION_ID_MAX_CHARS = 128  # spec section 6
 ANSWER_TEXT_MAX_CHARS = 2000   # spec section 6
 OPTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
@@ -305,6 +307,19 @@ def _actor_class(con, actor: str) -> str | None:
                    "SELECT 1 FROM hosts WHERE name=?", (actor, actor)).fetchone():
         return "host"
     return "agent"
+
+
+def _issuer_class(con, actor: str) -> str:
+    """Hub class for a successful commands.issue action.
+
+    The name human stays human. Another owner-class identity is recorded as
+    human too: that is the hub's class for an operator (human, agent, host,
+    or hub), and the actor column keeps their name. They are not agents.
+    """
+    if actor == HUMAN or _class_of(con, actor) == "owner":
+        return "human"
+    klass = _actor_class(con, actor)
+    return klass if klass is not None else "agent"
 
 
 # Passed to audit() when the caller wants the stored class left unset so the
@@ -709,12 +724,40 @@ def _utf8_len(text: str) -> int:
 
 def _bounded(value: str, field: str, limit: int) -> str:
     """Refuse a string over `limit` UTF-8 bytes. Never truncate: a shortened
-    name would point at a different agent or a different argument."""
+    argument would not be the one the issuer wrote."""
     size = _utf8_len(value)
     if size > limit:
         raise HostError("bad_request",
                         f"{field} may be at most {limit} bytes of UTF-8 ({size} given).")
     return value
+
+
+def _chars(value: str, field: str, limit: int) -> str:
+    """Refuse a name over `limit` characters. Never truncate: a shortened
+    name would point at a different agent."""
+    n = len(value)
+    if n > limit:
+        raise HostError("bad_request",
+                        f"{field} may be at most {limit} characters ({n} given).")
+    return value
+
+
+def _whole_timeout(value) -> int:
+    """timeout_s is a whole number of seconds, so a host can decode it as an int."""
+    if isinstance(value, bool):
+        number = None
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, int):
+        number = value
+    else:
+        number = None
+    if number is None or not (TIMEOUT_MIN_S <= number <= TIMEOUT_MAX_S):
+        raise HostError(
+            "bad_request",
+            f"timeout_s must be a whole number of seconds from {TIMEOUT_MIN_S} "
+            f"to {TIMEOUT_MAX_S}.")
+    return number
 
 
 def _validate_command_args(action: str, args: dict | None) -> tuple[dict, str | None, str | None]:
@@ -742,7 +785,7 @@ def _validate_command_args(action: str, args: dict | None) -> tuple[dict, str | 
         return val
 
     def req_name(key: str) -> str:
-        return _bounded(req_str(key), key, NAME_MAX_BYTES)
+        return _chars(req_str(key), key, NAME_MAX_CHARS)
 
     if action == "status.get":
         check_keys(set())
@@ -764,13 +807,7 @@ def _validate_command_args(action: str, args: dict | None) -> tuple[dict, str | 
                             f"agent.prompt text may be at most {PROMPT_MAX_BYTES} UTF-8 bytes.")
         clean: dict = {"agent": ag, "text": text}
         if "timeout_s" in raw and raw["timeout_s"] is not None:
-            t = raw["timeout_s"]
-            if (isinstance(t, bool) or not isinstance(t, (int, float))
-                    or not (TIMEOUT_MIN_S <= t <= TIMEOUT_MAX_S)):
-                raise HostError(
-                    "bad_request",
-                    f"timeout_s must be a number from {TIMEOUT_MIN_S} to {TIMEOUT_MAX_S}.")
-            clean["timeout_s"] = t
+            clean["timeout_s"] = _whole_timeout(raw["timeout_s"])
         return clean, ag, None
 
     if action == "agent.start":
@@ -848,7 +885,7 @@ def queue_command(
     tier = COMMAND_ACTIONS[action]
     target_agent = arg_agent if arg_agent is not None else agent
     if isinstance(target_agent, str) and arg_agent is None:
-        target_agent = _bounded(target_agent, "agent", NAME_MAX_BYTES)
+        target_agent = _chars(target_agent, "agent", NAME_MAX_CHARS)
     esc_id = arg_esc_id if arg_esc_id is not None else escalation_id
 
     if expires_in is not None and expires_at is not None:
@@ -926,7 +963,8 @@ def queue_command(
         target = f"{host}/{target_agent}" if target_agent else host
         audit(con, issued_by, "command_queued", tier=tier, target=target,
               result="queued",
-              detail=f"id={cmd_id} action={action} expires_at={exp_str}")
+              detail=f"id={cmd_id} action={action} expires_at={exp_str}",
+              actor_class=_issuer_class(con, issued_by))
         row = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
     return _cmd_row(row)
 
@@ -951,7 +989,8 @@ def set_tier_ceiling(host: str, ceiling: int, *, actor: str) -> dict:
                        else DEFAULT_TIER_CEILING)
         con.execute("UPDATE hosts SET tier_ceiling=? WHERE name=?", (ceiling, host))
         audit(con, actor, "host_ceiling", tier=ceiling, target=host,
-              detail=f"{old_ceiling} -> {ceiling}")
+              detail=f"{old_ceiling} -> {ceiling}",
+              actor_class=_issuer_class(con, actor))
 
         ts = now()
         rejected_ids = []
@@ -999,7 +1038,8 @@ def cancel_command(cmd_id: str, *, actor: str) -> dict:
         target = f"{row['host']}/{row['agent']}" if row["agent"] else row["host"]
         audit(con, actor, "command_cancelled", tier=row["tier"], target=target,
               result="rejected",
-              detail=f"id={cmd_id} action={row['action']} reason=cancelled")
+              detail=f"id={cmd_id} action={row['action']} reason=cancelled",
+              actor_class=_issuer_class(con, actor))
         updated = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
     return _cmd_row(updated)
 

@@ -175,8 +175,9 @@ The hub will drop v0 once no v0 host agents are left.
   noise doesn't flood the log.
 - **Forgetting a host cuts it off:** `relay forget-host <host>` removes it from
   the status view and revokes its host invite, so it can't re-register with its
-  old secret. To bring the machine back, create a new invite with
-  `relay invite <host> --host`. The audit log keeps its history.
+  old secret. It prints any commands that close, including ones left queued
+  after the host row is already gone. To bring the machine back, create a new
+  invite with `relay invite <host> --host`. The audit log keeps its history.
 - **Revoking isn't forgetting:** `relay revoke <host>` only cancels the invite.
   The machine stays in the status view and will show as DOWN, with a drop-off
   alert. Use `forget-host` to remove a machine for good.
@@ -195,9 +196,10 @@ commands:
 - `relay command <host> <action> [--agent ...] [--text ...] [--timeout S] [--harness ...] [--mode resident|oneshot] [--cwd ...] [--arg ...] [--expires 10m]`:
   validate arguments against the protocol §5 table, check the host's advertised
   `actions` and `tier_ceiling`, enforce the 8 KB UTF-8 cap on `agent.prompt`,
-  the 1–3600 range on `timeout_s` (the host may clamp that further to its own
-  maximum), 80 UTF-8 bytes on `agent` and `harness`, and 50 values of at most
-  1,024 UTF-8 bytes each on `agent.start` `--arg` (refused, not truncated),
+  whole-second `timeout_s` from 1 to 3600 (the host may clamp that further
+  to its own maximum), 80 characters on `agent` and `harness`, and 50 values
+  of at most 1,024 UTF-8 bytes each on `agent.start` `--arg` (refused, not
+  truncated),
   and the 100 queued-command limit per host (`rate_limited`), and enqueue the
   command bound to the host invite's `token_hash`. Warns when the host has
   never called `host_fetch`.

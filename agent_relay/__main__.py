@@ -325,9 +325,9 @@ def main() -> None:
         if forgotten["forgotten"]:
             print(f"Forgot {a.host} and revoked its host invite. To bring it back: "
                   f"relay invite {a.host} --host")
-            _print_closed(forgotten)
         else:
             print(f"No host named {a.host}.")
+        _print_closed(forgotten)
     elif a.cmd == "host-ceiling":
         try:
             res = hosts.set_tier_ceiling(a.host, a.ceiling, actor=core.HUMAN)
