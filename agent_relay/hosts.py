@@ -1175,13 +1175,15 @@ def _invite_hash(host: str) -> str | None:
 
 
 def _claim_commands(host: str, *, touch_fetch: bool,
-                    expect_hash: str | None = None) -> list[dict]:
+                    expect_hash: str | None = None) -> tuple[list[dict], list[str]]:
     """Atomically check and claim all eligible queued commands for host.
     Re-checks expiry, invite_hash, tier_ceiling, and advertised actions inside
     BEGIN IMMEDIATE. Eligible commands move to 'delivered' (at-most-once) and
-    are returned as spec section 5 envelopes in issue order."""
+    are returned as spec section 5 envelopes in issue order. Closed commands
+    are described for one summary alert per fetch; this function does not alert."""
     ts = now()
     envelopes: list[dict] = []
+    closed: list[str] = []
     with _con() as con:
         con.execute("BEGIN IMMEDIATE")
         host_row = con.execute(
@@ -1232,8 +1234,7 @@ def _claim_commands(host: str, *, touch_fetch: bool,
                 audit(con, "hub", "command_expired", tier=r["tier"], target=target,
                       result="expired",
                       detail=f"id={r['id']} action={r['action']} expires_at={r['expires_at']}")
-                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') "
-                            "expired before delivery.")
+                closed.append(f"{r['id']} ({r['action']}) expired")
                 continue
             if r["invite_hash"] != invite_hash:
                 con.execute(
@@ -1244,8 +1245,7 @@ def _claim_commands(host: str, *, touch_fetch: bool,
                 audit(con, "hub", "command_rejected", tier=r["tier"], target=target,
                       result="rejected",
                       detail=f"id={r['id']} action={r['action']} reason=invite_mismatch")
-                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') "
-                            "rejected: invite_mismatch.")
+                closed.append(f"{r['id']} ({r['action']}) rejected: invite_mismatch")
                 continue
             if r["tier"] != 4 and r["tier"] > ceiling:
                 con.execute(
@@ -1256,8 +1256,7 @@ def _claim_commands(host: str, *, touch_fetch: bool,
                 audit(con, "hub", "command_rejected", tier=r["tier"], target=target,
                       result="rejected",
                       detail=f"id={r['id']} action={r['action']} reason=ceiling_lowered")
-                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') "
-                            f"rejected: tier ceiling is {ceiling}.")
+                closed.append(f"{r['id']} ({r['action']}) rejected: tier ceiling is {ceiling}")
                 continue
             if r["action"] not in advertised:
                 con.execute(
@@ -1268,8 +1267,7 @@ def _claim_commands(host: str, *, touch_fetch: bool,
                 audit(con, "hub", "command_unsupported", tier=r["tier"], target=target,
                       result="unsupported",
                       detail=f"id={r['id']} action={r['action']} reason=unsupported_action")
-                _alert(con, f"Command {r['id']} ({r['action']} on '{host}') closed as "
-                            f"unsupported: host no longer advertises '{r['action']}'.")
+                closed.append(f"{r['id']} ({r['action']}) unsupported")
                 continue
 
             if con.execute(
@@ -1290,7 +1288,18 @@ def _claim_commands(host: str, *, touch_fetch: bool,
                     "ts": r["issued_at"],
                     "expires_at": r["expires_at"],
                 })
-    return envelopes
+    return envelopes, closed
+
+
+def _fetch_summary(host: str, notes: list[str]) -> None:
+    """One alert for everything a single host_fetch closed. Nothing when it
+    closed nothing. The person is not at the CLI; the host is polling."""
+    if not notes:
+        return
+    noun = "command" if len(notes) == 1 else "commands"
+    with _con() as con:
+        _alert(con, f"Closed {len(notes)} queued {noun} at fetch for '{host}': "
+                    + "; ".join(notes) + ".")
 
 
 def _has_queued_or_invalid(host: str, expect_hash: str | None = None) -> bool:
@@ -1336,8 +1345,11 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
         wait = 0.0 if wait_seconds <= 0 else min(float(wait_seconds), float(FETCH_MAX_SECONDS))
 
     start_hash = _invite_hash(host)
-    cmds = _claim_commands(host, touch_fetch=True, expect_hash=start_hash)
+    notes: list[str] = []
+    cmds, found = _claim_commands(host, touch_fetch=True, expect_hash=start_hash)
+    notes.extend(found)
     if cmds or wait <= 0:
+        _fetch_summary(host, notes)
         return {"v": 1, "commands": cmds}
 
     loop = asyncio.get_running_loop()
@@ -1345,11 +1357,14 @@ async def host_fetch(host: str, wait_seconds: int | float | None = None,
     while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
+            _fetch_summary(host, notes)
             return {"v": 1, "commands": []}
         await asyncio.sleep(min(FETCH_POLL_INTERVAL, remaining))
         if _has_queued_or_invalid(host, start_hash):
-            cmds = _claim_commands(host, touch_fetch=False, expect_hash=start_hash)
+            cmds, found = _claim_commands(host, touch_fetch=False, expect_hash=start_hash)
+            notes.extend(found)
             if cmds:
+                _fetch_summary(host, notes)
                 return {"v": 1, "commands": cmds}
 
 

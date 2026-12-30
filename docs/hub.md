@@ -92,7 +92,8 @@ while the state holds and reset when it changes.
 `wait_seconds` is optional (omitted = long-poll up to `RELAY_FETCH_MAX_SECONDS`,
 default 240; `0` or a negative value polls once and returns immediately). Commands are delivered at
 most once in issue order, and each fetch re-checks expiry, invite hash,
-`tier_ceiling`, and advertised `actions`.
+`tier_ceiling`, and advertised `actions`. Commands that fetch closes are
+audited one by one and covered by a single summary alert for that fetch.
 
 ```json
 {"v": 1, "wait_seconds": 60}
@@ -211,7 +212,8 @@ commands:
 Undelivered commands live for at most `RELAY_COMMAND_TTL_SECONDS` (default
 3600); `--expires` may shorten the deadline, never lengthen it. The 15-second
 watchdog expires overdue queued commands, audits each one, and sends one
-summary alert per sweep. It also alerts once if a delivered command has no
+summary alert per sweep. A fetch that closes commands sends one summary
+for that fetch. It also alerts once if a delivered command has no
 `host_result` after `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600); late
 results are still accepted. Revoking, replacing, or forgetting a host closes
 its queued commands as `rejected`, closes delivered commands without a result

@@ -991,6 +991,24 @@ async def main():
         "drivers": ["herdr"], "actions": ALL_ACTIONS,
     })
 
+    # 17e. Several fetch-time closures share one summary alert
+    c_f1 = queue(HF, "status.get", {})
+    c_f2 = queue(HF, "status.get", {})
+    past = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(timespec="seconds")
+    with hosts._con() as con:
+        con.execute("UPDATE host_commands SET expires_at=? WHERE id IN (?, ?)",
+                    (past, c_f1["id"], c_f2["id"]))
+    before_fetch = len(alerts_about("at fetch"))
+    code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    fetch_alerts = alerts_about("at fetch")
+    check("one fetch closes two expired commands with a single summary",
+          code == 200 and r.get("commands") == []
+          and len(fetch_alerts) == before_fetch + 1
+          and c_f1["id"] in fetch_alerts[-1] and c_f2["id"] in fetch_alerts[-1]
+          and hosts.get_command(c_f1["id"])["outcome"] == "expired"
+          and hosts.get_command(c_f2["id"])["outcome"] == "expired",
+          (code, r, fetch_alerts[-1:] if fetch_alerts else None))
+
     # --- 18. host_result: all outcomes, idempotency, unknown fields, and bad_request errors
     for out_val in hosts.COMMAND_OUTCOMES:
         c_o = queue(HF, "status.get", {})
