@@ -100,8 +100,18 @@ def _rows(cur) -> list[dict]:
 # ---------------------------------------------------------------- brief
 
 def _read(path: Path | str | None) -> str:
+    """UTF-8 text, with a leading BOM removed. A missing file is empty.
+
+    Anything else (UTF-16 from PowerShell's `>` / Out-File, or another
+    encoding) becomes a RelayError instead of an uncaught decode error,
+    which REST and MCP would otherwise turn into an HTTP 500.
+    """
     if path and Path(path).is_file():
-        return Path(path).read_text(encoding="utf-8-sig")
+        try:
+            return Path(path).read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            raise RelayError(
+                f"{path} isn't valid UTF-8. Ask the human to save it as UTF-8.") from None
     return ""
 
 

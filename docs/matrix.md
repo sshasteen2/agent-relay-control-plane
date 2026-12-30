@@ -74,7 +74,7 @@ same, and future owner surfaces (REST, web UI) will consult the same capability.
 | `relay allow a b` | a may message b, and b may message a |
 | `relay allow a b --one-way` | Only a → b |
 | `relay allow a --broadcast` | a may message `all` |
-| `relay deny a b [--one-way]` | Remove those grants |
+| `relay deny a b [--one-way] [--thread T]` | Remove those grants (default: the general thread) |
 | `relay deny a --broadcast` | Take back broadcasting |
 | `relay grants` | Every grant, where it came from, and who may broadcast |
 

@@ -1,16 +1,23 @@
-"""Check reading brief.md and lessons files, including UTF-8 BOM handling.
+"""Check reading brief.md and lessons files, including UTF-8 BOM handling
+and a clear error when a file is not UTF-8.
 
   python tests/brief_test.py
 
-Needs no relay: it works on its own throwaway files and database (any
+Needs no running relay: it works on its own throwaway files and database (any
 RELAY_DB, RELAY_BRIEF or RELAY_LESSONS_PATH in the environment is ignored).
+The REST and MCP checks call the handlers in-process.
 """
+import asyncio
 import gc
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from starlette.requests import Request
 
 TMP = Path(tempfile.mkdtemp(prefix="relay-brief-"))
 BRIEF = TMP / "brief.md"
@@ -20,7 +27,7 @@ os.environ["RELAY_BRIEF"] = str(BRIEF)
 os.environ.pop("RELAY_LESSONS_PATH", None)
 
 sys.path.insert(0, ".")
-from agent_relay import core  # noqa: E402
+from agent_relay import core, server  # noqa: E402
 
 failures = 0
 
@@ -30,6 +37,44 @@ def check(label, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + label + (f"  -> {detail}" if not cond else ""))
     if not cond:
         failures += 1
+
+
+def raises_utf8(label, fn, filename):
+    """RelayError naming the file and asking for UTF-8, never a decode crash."""
+    try:
+        got = fn()
+    except core.RelayError as e:
+        msg = str(e)
+        check(label, str(filename) in msg and "save it as UTF-8" in msg, msg)
+        return msg
+    except UnicodeDecodeError as e:
+        check(label, False, f"UnicodeDecodeError leaked: {e}")
+        return ""
+    check(label, False, f"no error, got {got!r}")
+    return ""
+
+
+def reports_utf8(label, result, filename):
+    msg = result.get("error", "") if isinstance(result, dict) else ""
+    check(label, str(filename) in msg and "save it as UTF-8" in msg and "Traceback" not in msg,
+          result)
+
+
+def rest_call(tool, body):
+    payload = json.dumps(body).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": f"/api/{tool}",
+        "raw_path": f"/api/{tool}".encode(), "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 12345), "server": ("127.0.0.1", 8765),
+        "path_params": {"tool": tool},
+    }
+    return asyncio.run(server.api_call(Request(scope, receive)))
 
 
 SAMPLE_BRIEF = "# Project Brief\n\nShip the relay cleanly.\n"
@@ -81,6 +126,102 @@ try:
     check("BOM lessons file keeps the same brief_version()",
           bom_with_lessons_ver == plain_with_lessons_ver,
           (bom_with_lessons_ver, plain_with_lessons_ver))
+
+    # Encoding errors. REST (api_call) and MCP (_call / the tool functions)
+    # already turn a RelayError into a client error. The human's CLI never
+    # reads these files; `who` is the check that a bad brief doesn't crash it.
+    core.LESSONS_PATH = None
+    with core._db() as con:
+        seen_before = con.execute("SELECT brief_seen FROM agents WHERE name=?",
+                                  ("bom-tester",)).fetchone()[0]
+
+    BRIEF.write_bytes("Not UTF-8".encode("utf-16"))  # BOM + UTF-16, as Out-File does
+    raises_utf8("UTF-16 brief_text() asks for UTF-8", core.brief_text, BRIEF)
+    raises_utf8("UTF-16 brief_version() asks for UTF-8", core.brief_version, BRIEF)
+    raises_utf8("UTF-16 get_brief() asks for UTF-8",
+                lambda: core.get_brief("bom-tester"), BRIEF)
+    raises_utf8("UTF-16 send_message() asks for UTF-8",
+                lambda: core.send_message("bom-tester", "human", "hi"), BRIEF)
+    raises_utf8("UTF-16 claim() asks for UTF-8",
+                lambda: core.claim("bom-tester", "notes.md"), BRIEF)
+    raises_utf8("UTF-16 log_event() asks for UTF-8",
+                lambda: core.log_event("bom-tester", "note", "hi"), BRIEF)
+    raises_utf8("UTF-16 read_messages() asks for UTF-8",
+                lambda: core.read_messages("bom-tester"), BRIEF)
+    with core._db() as con:
+        seen_after = con.execute("SELECT brief_seen FROM agents WHERE name=?",
+                                 ("bom-tester",)).fetchone()[0]
+    check("a failed read does not record a new brief_seen",
+          seen_after == seen_before, (seen_before, seen_after))
+
+    reports_utf8("MCP get_brief reports the UTF-8 error",
+                 server.get_brief(None, "bom-tester"), BRIEF)
+    reports_utf8("MCP send_message reports the UTF-8 error",
+                 server.send_message(None, "human", "hi", agent="bom-tester"), BRIEF)
+    reports_utf8("MCP read_messages reports the UTF-8 error",
+                 server.read_messages(None, agent="bom-tester"), BRIEF)
+    core.send_message(core.HUMAN, "bom-tester", "ping", verified=True)
+    reports_utf8("MCP wait_for_messages reports the UTF-8 error",
+                 asyncio.run(server.wait_for_messages(None, 5, "bom-tester")), BRIEF)
+
+    resp = rest_call("get_brief", {"agent": "bom-tester"})
+    body = json.loads(resp.body)
+    check("REST get_brief is 400, not 500, and asks for UTF-8",
+          resp.status_code == 400 and str(BRIEF) in body.get("error", "")
+          and "save it as UTF-8" in body.get("error", ""),
+          (resp.status_code, body))
+    resp = rest_call("send_message", {"agent": "bom-tester", "to": "human", "body": "hi"})
+    body = json.loads(resp.body)
+    check("REST send_message is 400, not 500, and asks for UTF-8",
+          resp.status_code == 400 and "save it as UTF-8" in body.get("error", ""),
+          (resp.status_code, body))
+
+    cli = subprocess.run([sys.executable, "-m", "agent_relay", "who"],
+                         env=os.environ.copy(), capture_output=True, text=True)
+    check("CLI who does not read brief.md, so a UTF-16 brief is not a traceback",
+          cli.returncode == 0 and "Traceback" not in cli.stderr and "Traceback" not in cli.stdout
+          and "bom-tester" in cli.stdout,
+          (cli.returncode, cli.stdout, cli.stderr))
+
+    BRIEF.write_bytes("caf\xe9".encode("latin-1"))
+    raises_utf8("a non-UTF-16 bad encoding also asks for UTF-8", core.brief_text, BRIEF)
+
+    # Valid files keep working after a bad read, including a UTF-8 BOM and
+    # the empty-brief placeholder.
+    BRIEF.write_bytes(b"")
+    check("empty brief still uses the placeholder",
+          core.brief_text().startswith("(No brief yet"), repr(core.brief_text()))
+    BRIEF.write_bytes(b"\xef\xbb\xbf")
+    check("BOM-only brief still uses the placeholder",
+          core.brief_text().startswith("(No brief yet"), repr(core.brief_text()))
+    BRIEF.write_bytes(b"\xef\xbb\xbf" + SAMPLE_BRIEF.encode("utf-8"))
+    check("UTF-8 BOM brief still reads after an encoding error",
+          core.brief_text() == SAMPLE_BRIEF, repr(core.brief_text()))
+    got = server.get_brief(None, "bom-tester")
+    check("MCP get_brief returns the brief once it is UTF-8 again",
+          got.get("brief") == SAMPLE_BRIEF and "error" not in got, got)
+    resp = rest_call("get_brief", {"agent": "bom-tester"})
+    body = json.loads(resp.body)
+    check("REST get_brief returns the brief once it is UTF-8 again",
+          resp.status_code == 200 and body.get("brief") == SAMPLE_BRIEF,
+          (resp.status_code, body))
+
+    core.LESSONS_PATH = str(LESSONS)
+    LESSONS.write_bytes("A lesson".encode("utf-16"))
+    msg = raises_utf8("UTF-16 lessons file asks for UTF-8", core.brief_text, LESSONS)
+    check("a bad lessons file is named, not the brief",
+          msg and str(BRIEF) not in msg, msg)
+    reports_utf8("MCP get_brief names a bad lessons file",
+                 server.get_brief(None, "bom-tester"), LESSONS)
+    core.LESSONS_PATH = str(TMP / "missing-lessons.md")
+    check("a missing lessons file is still ignored",
+          core.brief_text() == SAMPLE_BRIEF, repr(core.brief_text()))
+    LESSONS.write_bytes(b"\xef\xbb\xbf" + SAMPLE_LESSONS.encode("utf-8"))
+    core.LESSONS_PATH = str(LESSONS)
+    restored = core.brief_text()
+    check("UTF-8 BOM lessons still append after an encoding error",
+          restored.startswith(SAMPLE_BRIEF) and "\ufeff" not in restored
+          and SAMPLE_LESSONS.strip() in restored, repr(restored))
 finally:
     core.LESSONS_PATH = None
     gc.collect()  # let SQLite connections close before cleanup on Windows
