@@ -506,6 +506,10 @@ async def main():
         check("owner-class identity not named human can answer_escalation",
               owned["command"]["issued_by"] == owner and owned["action"] == "agent.answer",
               owned)
+        answered = [e for e in hosts.list_audit(30)
+                    if e["actor"] == owner and e["action"] == "escalation_answered"]
+        check("a non-human owner answer is audited as human, not agent",
+              bool(answered) and answered[-1]["actor_class"] == "human", answered[-1:])
         hosts.cancel_command(owned["command"]["id"], actor=owner)
     finally:
         with core._db() as con:

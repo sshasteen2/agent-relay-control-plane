@@ -302,11 +302,14 @@ refused with `rate_limited` and a clear message. `agent.prompt` carries
 text only, capped at 8 KB (8,192 bytes of UTF-8, a payload limit: Python
 `len(text.encode())`, Go `len(text)`) — large payloads belong in files
 the agent can read, referenced by path, not inlined into the command.
-`timeout_s`, when given, must be a number from 1 to 3600 inclusive. The
-hub refuses anything outside that range with `bad_request` and does not
-clamp it; the host clamps a value the hub accepted down to the host's
-own maximum, which may be lower. `agent` and `harness` are at most 80
-bytes of UTF-8. `agent.start`'s `args` is at most 50 strings, each at
+`timeout_s`, when given, must be a whole number of seconds from 1 to 3600
+inclusive. The hub refuses a fraction or anything outside that range with
+`bad_request` and does not clamp it, so a host can decode the value as an
+int; the host clamps a value the hub accepted down to the host's own
+maximum, which may be lower. `agent` and `harness` are at most 80
+characters (a display limit: Python `len()`, Go `utf8.RuneCountInString`),
+the same way a heartbeat stores a name, so a name the hub kept can be
+named in a command. `agent.start`'s `args` is at most 50 strings, each at
 most 1,024 bytes of UTF-8. Over any of these the hub refuses the command
 with `bad_request` and does not truncate: a shortened name would point
 at a different agent.
@@ -407,11 +410,14 @@ generic card with `"kind": "blocked"` and options from `wake`,
   `timeout_s`). `submitted-unknown` is never retried automatically; a
   human decides whether to resend.
 - **Hub-recorded outcomes.** When a command cannot be delivered, the hub
-  closes it directly and audits every closure. Expiry, the one
-  hub-initiated closure, sends one summary alert per sweep. Lowering a
-  ceiling, replacing or revoking an invite, forgetting a host, and
-  cancelling print what they closed and send no alert; a delivered
-  command closed that way says the action may have run:
+  closes it directly and audits every closure. Alerts are for what the
+  hub does with nobody present, one summary for each of those moments:
+  the watchdog's expiry sweep sends one summary, and a fetch that closes
+  commands (expired, unsupported, over the ceiling, or an invite
+  mismatch) sends one summary for that fetch rather than one alert per
+  command. Lowering a ceiling, replacing or revoking an invite,
+  forgetting a host, and cancelling print what they closed and send no
+  alert; a delivered command closed that way says the action may have run:
   - `expired`: `expires_at` or TTL passed (at fetch or by the watchdog).
   - `rejected` (with reason): `tier_ceiling` lowered (`ceiling_lowered`),
     invite revoked or replaced (re-invited), host forgotten, or command
@@ -427,9 +433,11 @@ generic card with `"kind": "blocked"` and options from `wake`,
   (default 3600). The issuer may pass a shorter `--expires`, never a
   longer one, so `expires_at = min(requested, issued + TTL)`. Expired
   commands are never delivered late: enforced at fetch and by the hub's
-  watchdog, which closes them as `expired` and sends one summary alert
-  for the sweep. The hub's fetch-time check is authoritative; the host
-  does not enforce `expires_at` itself (host clocks skew and lie, §4).
+  watchdog. The watchdog sends one summary alert for the sweep. A fetch
+  that finds commands already expired closes them and includes them in
+  that fetch's single summary. The hub's fetch-time check is
+  authoritative; the host does not enforce `expires_at` itself (host
+  clocks skew and lie, §4).
 - **Idempotent acks.** `host_result` is idempotent: re-sending a result
   for the same command id changes nothing and echoes the stored outcome.
 
