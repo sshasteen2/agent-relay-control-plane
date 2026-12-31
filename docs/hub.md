@@ -10,8 +10,9 @@ The hub speaks **protocol v1**, as defined in
 host agents can upgrade one at a time. Each reply mirrors the request's `v`.
 See [v0 is still accepted](#v0-is-still-accepted) below.
 
-The hub is **visibility only** so far: it records what host agents report and
-alerts the human. It sends no commands.
+The hub records what host agents report, alerts the human, and queues
+human-issued commands via the CLI (host-side fetch/result calls follow in
+[#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21)).
 
 ## Joining as a host
 
@@ -49,9 +50,10 @@ Reply:
  "heartbeat_every_seconds": 30, "stale_after_seconds": 90, "versions": [0, 1]}
 ```
 
-`name` must be the invite's own name. `tier_ceiling` is 1 (view) for every host
-until commands exist; the human will raise it per host. It is never derived
-from the `actions` a host advertises.
+`name` must be the invite's own name. `tier_ceiling` defaults to 1 (view) and
+is raised per host with `relay host-ceiling <host> <1-3>`. It is never derived
+from the `actions` a host advertises, and it resets to 1 whenever the host's
+invite is revoked, replaced, or forgotten.
 
 `drivers` and `actions` may list at most 50 entries each; an entry longer than
 80 characters is cut to 80.
@@ -149,11 +151,47 @@ The hub will drop v0 once no v0 host agents are left.
   noise doesn't flood the log.
 - **Forgetting a host cuts it off:** `relay forget-host <host>` removes it from
   the status view and revokes its host invite, so it can't re-register with its
-  old secret. To bring the machine back, create a new invite with
-  `relay invite <host> --host`. The audit log keeps its history.
+  old secret. It prints any commands that close, including ones left queued
+  after the host row is already gone. To bring the machine back, create a new
+  invite with `relay invite <host> --host`. The audit log keeps its history.
 - **Revoking isn't forgetting:** `relay revoke <host>` only cancels the invite.
   The machine stays in the status view and will show as DOWN, with a drop-off
   alert. Use `forget-host` to remove a machine for good.
+
+## Commands (owner CLI)
+
+Issuing, changing a tier ceiling, and cancelling require the `commands.issue`
+capability, seeded on the owner class beside `matrix.manage`. The CLI passes
+the actor explicitly (there is no default). Today only the local relay CLI
+holds an owner-class credential, and there is no REST or MCP tool for issuing
+commands:
+
+- `relay host-ceiling <host> <1-3>`: set a host's `tier_ceiling`. Lowering it
+  closes queued commands above the new ceiling (except tier 4) as `rejected`
+  (`ceiling_lowered`) and prints each closed command. No alert.
+- `relay command <host> <action> [--agent ...] [--text ...] [--timeout S] [--harness ...] [--mode resident|oneshot] [--cwd ...] [--arg ...] [--expires 10m]`:
+  validate arguments against the protocol §5 table, check the host's advertised
+  `actions` and `tier_ceiling`, enforce the 8 KB UTF-8 cap on `agent.prompt`,
+  whole-second `timeout_s` from 1 to 3600 (the host may clamp that further
+  to its own maximum), 80 characters on `agent` and `harness`, and 50 values
+  of at most 1,024 UTF-8 bytes each on `agent.start` `--arg` (refused, not
+  truncated),
+  and the 100 queued-command limit per host (`rate_limited`), and enqueue the
+  command bound to the host invite's `token_hash`. Warns when the host has
+  never called `host_fetch`.
+- `relay commands [cmd_id] [--host H] [--open] [-n N]`: list commands or inspect
+  one by id.
+- `relay cancel <cmd_id>`: cancel a queued command (closed as `rejected` with
+  reason `cancelled`) and print it. No alert.
+
+Undelivered commands live for at most `RELAY_COMMAND_TTL_SECONDS` (default
+3600); `--expires` may shorten the deadline, never lengthen it. The 15-second
+watchdog expires overdue queued commands, audits each one, and sends one
+summary alert per sweep. Revoking, replacing, or forgetting a host closes its
+queued commands as `rejected`, closes delivered commands without a result as
+`failed` (the CLI prints that the action may have run), closes open
+escalations, and resets its `tier_ceiling` to 1. Those closures are audited
+and printed, not alerted.
 
 ## Upgrades and rollback
 
@@ -179,3 +217,4 @@ needs nothing: the v1 hub still accepts v0 host agents.
 |---|---|---|
 | `RELAY_HEARTBEAT_SECONDS` | 30 | How often the hub asks hosts to send a heartbeat |
 | `RELAY_HOST_STALE_SECONDS` | 90 | Silence after which a host is marked down |
+| `RELAY_COMMAND_TTL_SECONDS` | 3600 | Maximum lifetime for an undelivered queued command |

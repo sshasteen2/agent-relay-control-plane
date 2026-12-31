@@ -234,11 +234,15 @@ def propose_brief_change(agent: str, proposal: str) -> dict:
 # for agents. Identity classes and capabilities are data: no row in
 # identity_classes means class "agent", except the "human" alias, which is the
 # first "owner". Owner-class identities are reachable by anyone and may reach
-# anyone. Changing the matrix requires the 'matrix.manage' capability (seeded on
-# 'owner'); today only the local CLI holds an owner-class credential.
+# anyone. Changing the matrix requires the 'matrix.manage' capability.
+# Issuing host commands requires 'commands.issue'. Both are seeded on
+# 'owner' as rows in class_capabilities, not as a schema change: a database
+# from before either capability gains the missing rows the next time it is
+# opened, and an older relay ignores rows it doesn't know. Today only the
+# local CLI holds an owner-class credential.
 
 STRICT_STATES = ("on", "off")
-OWNER_CAPABILITIES = ("broadcast", "matrix.manage")
+OWNER_CAPABILITIES = ("broadcast", "matrix.manage", "commands.issue")
 
 
 def _setting(con, key: str) -> str | None:

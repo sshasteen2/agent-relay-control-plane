@@ -22,9 +22,15 @@
   python -m agent_relay deny <a> <b> [--one-way] [--thread T]  remove grants (default: general; also: --broadcast)
   python -m agent_relay grants                        the matrix: grants and who may broadcast
   python -m agent_relay forget-host <host>            remove a host and revoke its host invite
+  python -m agent_relay host-ceiling <host> <1-3>     set a host's command tier ceiling
+  python -m agent_relay command <host> <action> ...   queue a command for a host
+  python -m agent_relay commands [id] [--host H] [--open]  list or inspect commands
+  python -m agent_relay cancel <cmd_id>               cancel a queued command
 """
 import argparse
+import json
 import os
+import re
 import sys
 
 from . import core, hosts
@@ -52,6 +58,36 @@ the 'agent' argument.""")
     if not url:
         print("\nTip: pass --url https://... (or set RELAY_PUBLIC_URL) to print the "
               "real tunnel address.")
+
+
+def _parse_duration(spec: str) -> int:
+    """Parse a positive duration like '30', '30s', '10m', or '1h' into seconds."""
+    match = re.fullmatch(r"(\d+)([smh]?)", spec.strip().lower())
+    if not match:
+        raise core.RelayError(
+            f"Invalid duration {spec!r}; use seconds or a suffix s/m/h (e.g. 60s, 10m, 1h).")
+    value, unit = int(match.group(1)), match.group(2)
+    mult = {"": 1, "s": 1, "m": 60, "h": 3600}[unit]
+    secs = value * mult
+    if secs <= 0:
+        raise core.RelayError("Duration must be greater than zero.")
+    return secs
+
+
+def _print_closed(closed: dict) -> None:
+    """Print commands an invite change or forget closed. The hub audited them
+    and sent no alert; a delivered command says the action may have run."""
+    rejected = closed.get("rejected") or []
+    failed = closed.get("failed") or []
+    if rejected:
+        print(f"Closed {len(rejected)} queued command(s):")
+        for c in rejected:
+            print(f"  {c['id']}  {c['action']}  {c['agent'] or '-'}")
+    if failed:
+        print(f"Closed {len(failed)} delivered command(s) without a result "
+              "(the action may have run):")
+        for c in failed:
+            print(f"  {c['id']}  {c['action']}  {c['agent'] or '-'}  {c['detail']}")
 
 
 def _ago(ts: str) -> str:
@@ -119,6 +155,30 @@ def main() -> None:
             s.add_argument("--thread", default="",
                            help="remove only grants scoped to this thread (default: general)")
     sub.add_parser("grants")
+    s = sub.add_parser("host-ceiling")
+    s.add_argument("host")
+    s.add_argument("ceiling", type=int, help="tier ceiling (1-3)")
+    s = sub.add_parser("command")
+    s.add_argument("host")
+    s.add_argument("action")
+    s.add_argument("--agent")
+    s.add_argument("--text")
+    s.add_argument("--timeout", type=float, dest="timeout_s",
+                   help="optional timeout_s for agent.prompt")
+    s.add_argument("--harness")
+    s.add_argument("--mode", choices=hosts.START_MODES)
+    s.add_argument("--cwd")
+    s.add_argument("--arg", action="append", dest="start_args",
+                   help="repeatable arg for agent.start")
+    s.add_argument("--expires", help="shorter expiry, e.g. 60s, 10m, 1h")
+    s = sub.add_parser("commands")
+    s.add_argument("cmd_id", nargs="?", help="optional command id to inspect")
+    s.add_argument("--host")
+    s.add_argument("--open", action="store_true", dest="open_only",
+                   help="only queued or delivered commands")
+    s.add_argument("-n", type=int, default=30)
+    s = sub.add_parser("cancel")
+    s.add_argument("cmd_id")
     a = p.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -131,17 +191,19 @@ def main() -> None:
     elif a.cmd == "invite":
         token = core.create_invite(a.agent)
         if a.host:
-            hosts.mark_host_invite(a.agent)
+            closed = hosts.mark_host_invite(a.agent)
         else:
-            hosts.unmark_host_invite(a.agent)
+            closed = hosts.unmark_host_invite(a.agent, reason="invite_replaced")
         _print_invite(a.agent, token, a.url)
         if a.host:
             print(f"\nThis is a host invite: '{a.agent}' can register as a machine "
                   "(host_register / host_heartbeat).")
+        _print_closed(closed)
     elif a.cmd == "revoke":
-        hosts.unmark_host_invite(a.agent)
+        closed = hosts.unmark_host_invite(a.agent)
         print(f"Revoked {a.agent}'s invite." if core.revoke_invite(a.agent)
               else f"{a.agent} had no invite.")
+        _print_closed(closed)
     elif a.cmd == "invites":
         for i in core.list_invites() or [{"agent": "(none yet)", "created_at": ""}]:
             print(f"{i['agent']:<14} {i['created_at']}")
@@ -197,9 +259,10 @@ def main() -> None:
                   "(relay invite <host-name> --host).")
         for h in rows:
             mark = "UP  " if h["status"] == "up" else "DOWN"
-            print(f"{mark} {h['name']:<16} last heard {_ago(h['last_seen'])}  "
-                  f"{h['platform'] or ''} {h['agent_version'] or ''}  "
-                  f"tier ceiling {h['tier_ceiling']}".rstrip())
+            queued = f"  queued {h['queued_commands']}" if h.get("queued_commands") else ""
+            print((f"{mark} {h['name']:<16} last heard {_ago(h['last_seen'])}  "
+                   f"{h['platform'] or ''} {h['agent_version'] or ''}  "
+                   f"tier ceiling {h['tier_ceiling']}{queued}").rstrip())
             if h["labels"]:
                 print("       labels " + "  ".join(f"{k}={v}" for k, v in h["labels"].items()))
             for ag in h["agents"]:
@@ -258,9 +321,82 @@ def main() -> None:
             print("  No grants yet.")
         print("May broadcast: " + (", ".join(g["broadcast"]) or "only the human"))
     elif a.cmd == "forget-host":
-        print(f"Forgot {a.host} and revoked its host invite. To bring it back: "
-              f"relay invite {a.host} --host" if hosts.forget_host(a.host)
-              else f"No host named {a.host}.")
+        forgotten = hosts.forget_host(a.host)
+        if forgotten["forgotten"]:
+            print(f"Forgot {a.host} and revoked its host invite. To bring it back: "
+                  f"relay invite {a.host} --host")
+        else:
+            print(f"No host named {a.host}.")
+        _print_closed(forgotten)
+    elif a.cmd == "host-ceiling":
+        try:
+            res = hosts.set_tier_ceiling(a.host, a.ceiling, actor=core.HUMAN)
+        except core.RelayError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Set {res['host']} tier ceiling to {res['tier_ceiling']} "
+              f"({hosts.TIERS[res['tier_ceiling']]}).")
+        if res["rejected_commands"]:
+            print(f"Closed {len(res['rejected_commands'])} queued command(s) above "
+                  "the new ceiling:")
+            for cid in res["rejected_commands"]:
+                c = hosts.get_command(cid) or {"action": "?", "agent": None}
+                print(f"  {cid}  {c['action']}  {c['agent'] or '-'}")
+    elif a.cmd == "command":
+        cmd_args = {}
+        if a.agent is not None:
+            cmd_args["agent"] = a.agent
+        if a.text is not None:
+            cmd_args["text"] = a.text
+        if a.timeout_s is not None:
+            cmd_args["timeout_s"] = a.timeout_s
+        if a.harness is not None:
+            cmd_args["harness"] = a.harness
+        if a.mode is not None:
+            cmd_args["mode"] = a.mode
+        if a.cwd is not None:
+            cmd_args["cwd"] = a.cwd
+        if a.start_args is not None:
+            cmd_args["args"] = a.start_args
+        try:
+            expires_in = _parse_duration(a.expires) if a.expires is not None else None
+            cmd = hosts.queue_command(a.host, a.action, cmd_args, expires_in=expires_in,
+                                      issued_by=core.HUMAN)
+        except core.RelayError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Queued {cmd['id']} ({cmd['action']} on {cmd['host']}, tier {cmd['tier']}, "
+              f"expires {cmd['expires_at']}).")
+        host_info = next((h for h in hosts.list_hosts() if h["name"] == a.host), None)
+        if host_info and host_info.get("last_fetch_at") is None:
+            print(f"Warning: host '{a.host}' has never called host_fetch; this command "
+                  "will wait until a fetch-capable host agent connects or it expires.",
+                  file=sys.stderr)
+    elif a.cmd == "commands":
+        hosts.expire_commands()
+        if a.cmd_id:
+            cmd = hosts.get_command(a.cmd_id)
+            if cmd is None:
+                print(f"Error: Unknown command '{a.cmd_id}'.", file=sys.stderr)
+                sys.exit(1)
+            print(json.dumps(cmd, indent=2))
+        else:
+            rows = hosts.list_commands(host=a.host, open_only=a.open_only, limit=a.n)
+            if not rows:
+                print("No commands.")
+            for c in rows:
+                target = f"{c['host']}/{c['agent']}" if c["agent"] else c["host"]
+                status = c["state"] if c["state"] != "closed" else f"closed({c['outcome']})"
+                extra = f"  reason={c['reason']}" if c["reason"] else ""
+                print(f"{c['id']}  {status:<20} tier={c['tier']}  {c['action']:<16} "
+                      f"{target:<20} expires={c['expires_at']}{extra}")
+    elif a.cmd == "cancel":
+        try:
+            cmd = hosts.cancel_command(a.cmd_id, actor=core.HUMAN)
+        except core.RelayError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Cancelled {cmd['id']} ({cmd['action']} on {cmd['host']}).")
 
 
 if __name__ == "__main__":

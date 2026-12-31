@@ -5,8 +5,8 @@ agents can upgrade one at a time (spec section 8). Each reply mirrors the
 request's `v`: a v0 caller gets v0 fields and flat string errors, a v1 caller
 gets v1 fields and structured errors. Everything is kept in this module,
 separate from the relay core, so it can change without touching the core. The
-hub is visibility only so far: it records what host agents report and alerts
-the human; it sends no commands.
+hub records what host agents report, alerts the human, and queues
+human-issued commands for hosts to fetch.
 
 A host agent connects with its own host invite (relay invite <host-name> --host),
 calls host_register once, then host_heartbeat every HEARTBEAT_EVERY seconds with the
@@ -17,9 +17,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import secrets
 from datetime import datetime, timedelta, timezone
 
-from .core import HUMAN, NAME_RE, RelayError, _db, _rows, list_agents, now, revoke_invite
+from .core import (
+    HUMAN, NAME_RE, RelayError, _capabilities, _class_of, _db, _rows,
+    list_agents, now, revoke_invite,
+)
 
 PROTOCOL_VERSION = 1           # the newest version this hub speaks
 SUPPORTED_VERSIONS = (0, 1)    # v0 stays until no v0 host agents are left (#13)
@@ -41,6 +46,34 @@ LIST_LIMIT, ITEM_LIMIT = 50, 80  # caps for drivers / actions lists
 # not cut, when too long: a shortened label would name the wrong place.
 LABEL_KEYS = ("node", "namespace", "workload")
 LABEL_VALUE_LIMIT = 253  # a full DNS name, e.g. a Kubernetes node name
+COMMAND_TTL_SECONDS = int(os.environ.get("RELAY_COMMAND_TTL_SECONDS", "3600"))
+MAX_QUEUED_COMMANDS_PER_HOST = 100
+PROMPT_MAX_BYTES = 8192        # 8 KB UTF-8 bytes (spec section 5)
+# timeout_s is refused outside this range. The host may clamp a value the
+# hub accepted down to its own maximum, which can be lower (spec section 5).
+TIMEOUT_MIN_S, TIMEOUT_MAX_S = 1, 3600
+# agent and harness are display names, counted in characters like a heartbeat
+# and an escalation card, so a name the hub stored can be named in a command.
+NAME_MAX_CHARS = 80
+START_ARGS_MAX_COUNT = 50
+START_ARG_MAX_BYTES = 1024     # agent.start arg values, UTF-8 bytes; refused, not cut
+ESCALATION_ID_MAX_CHARS = 128  # spec section 6
+ANSWER_TEXT_MAX_CHARS = 2000   # spec section 6
+OPTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+TIER_CEILING_MIN, TIER_CEILING_MAX = 1, 3
+# Spec section 5: closed action table and authority tiers.
+COMMAND_ACTIONS = {
+    "status.get": 1,
+    "agent.wake": 2,
+    "agent.prompt": 2,
+    "agent.interrupt": 2,
+    "agent.start": 3,
+    "agent.stop": 3,
+    "agent.answer": 4,
+}
+COMMAND_OUTCOMES = ("applied", "rejected", "expired", "unsupported",
+                    "failed", "submitted-unknown")
+START_MODES = ("resident", "oneshot")
 
 
 class HostError(RelayError):
@@ -260,15 +293,65 @@ def _actor_class(con, actor: str) -> str | None:
     return "agent"
 
 
+def _issuer_class(con, actor: str) -> str:
+    """Hub class for a successful commands.issue action.
+
+    The name human stays human. Another owner-class identity is recorded as
+    human too: that is the hub's class for an operator (human, agent, host,
+    or hub), and the actor column keeps their name. They are not agents.
+    """
+    if actor == HUMAN or _class_of(con, actor) == "owner":
+        return "human"
+    klass = _actor_class(con, actor)
+    return klass if klass is not None else "agent"
+
+
+# Passed to audit() when the caller wants the stored class left unset so the
+# hub's own classification is used. A caller that passes None stores NULL,
+# which is how an unverified actor is recorded (same as the matrix audit).
+_ACTOR_CLASS_UNSET = object()
+
+
 def audit(con, actor: str, action: str, tier: int = 1, target: str = "",
-          result: str = "ok", detail: str = "") -> None:
-    """Record one action. Every control verb will go through here."""
+          result: str = "ok", detail: str = "", *,
+          actor_class=_ACTOR_CLASS_UNSET) -> None:
+    """Record one action. Every control verb will go through here.
+
+    actor_class, when passed, is stored as given, including None for a caller
+    who could not be identified. Left unset, the hub classifies the actor.
+    """
     if tier not in TIERS:
         raise RelayError(f"tier must be one of {sorted(TIERS)}")
+    if actor_class is _ACTOR_CLASS_UNSET:
+        actor_class = _actor_class(con, actor)
     con.execute("INSERT INTO audit_log (at, actor, actor_class, action, tier, target, "
                 "result, detail) VALUES (?,?,?,?,?,?,?,?)",
-                (now(), actor, _actor_class(con, actor), action, str(tier), target,
+                (now(), actor, actor_class, action, str(tier), target,
                  result, detail))
+
+
+def _check_issue(actor: str, action: str, target: str = "") -> None:
+    """Gate issuing on the 'commands.issue' capability.
+
+    There is no default actor. An empty actor is refused and audited with no
+    class, the way _check_manage records a missing matrix actor. The audit
+    commits before the error is raised, so a refusal is not rolled back with
+    the command it blocked.
+    """
+    with _con() as con:
+        if actor and "commands.issue" in _capabilities(con, actor):
+            return
+        verified = bool(actor)
+        audit(con, actor or "(unknown)", action, target=target, result="refused",
+              detail="missing capability: commands.issue",
+              actor_class=_class_of(con, actor) if verified else None)
+    who = actor or "(none)"
+    raise HostError(
+        "unauthorized",
+        f"'{who}' doesn't have the 'commands.issue' capability. "
+        "Only an identity with 'commands.issue' (owner class; today, the local "
+        "relay CLI) can issue host commands.",
+        403)
 
 
 def audit_refusal(actor: str | None, action: str, target: str, reason: str) -> None:
@@ -300,16 +383,76 @@ def _alert(con, text: str) -> None:
 # A host uses an ordinary relay invite, marked as a host invite, so an agent's
 # invite can't be used to pose as a machine.
 
-def mark_host_invite(host: str) -> None:
+def _sweep_host_on_invite_change(con, host: str, reason: str) -> dict:
+    """Close queued/delivered commands, close open escalations, and reset the
+    host's tier ceiling whenever its invite is revoked, replaced, or forgotten.
+
+    Every closure is audited. Nothing is alerted: the person at the CLI is
+    present, and the CLI prints what closed, including the warning that a
+    delivered command's action may have run.
+    """
+    ts = now()
+    rejected, failed = [], []
+    for r in con.execute(
+        "SELECT id, action, tier, agent FROM host_commands "
+        "WHERE host=? AND state='queued' ORDER BY rowid", (host,)
+    ).fetchall():
+        con.execute(
+            "UPDATE host_commands SET state='closed', completed_at=?, "
+            "outcome='rejected', reason=? WHERE id=? AND state='queued'",
+            (ts, reason, r["id"]))
+        target = f"{host}/{r['agent']}" if r["agent"] else host
+        audit(con, "hub", "command_rejected", tier=r["tier"], target=target,
+              result="rejected",
+              detail=f"id={r['id']} action={r['action']} reason={reason}")
+        rejected.append({"id": r["id"], "action": r["action"], "agent": r["agent"],
+                         "host": host, "reason": reason})
+
+    label = reason.replace("_", " ")
+    for r in con.execute(
+        "SELECT id, action, tier, agent FROM host_commands "
+        "WHERE host=? AND state='delivered' ORDER BY rowid", (host,)
+    ).fetchall():
+        detail_msg = f"{label} before a result; the action may have run"
+        con.execute(
+            "UPDATE host_commands SET state='closed', completed_at=?, "
+            "outcome='failed', reason=?, detail=? WHERE id=? AND state='delivered'",
+            (ts, reason, detail_msg, r["id"]))
+        target = f"{host}/{r['agent']}" if r["agent"] else host
+        audit(con, "hub", "command_failed", tier=r["tier"], target=target,
+              result="failed",
+              detail=f"id={r['id']} action={r['action']} {detail_msg}")
+        failed.append({"id": r["id"], "action": r["action"], "agent": r["agent"],
+                       "host": host, "reason": reason, "detail": detail_msg})
+
+    con.execute(
+        "UPDATE host_escalations SET closed_at=?, close_reason=? "
+        "WHERE host=? AND closed_at IS NULL",
+        (ts, reason, host))
+
+    if con.execute(
+        "UPDATE hosts SET tier_ceiling=NULL WHERE name=? AND tier_ceiling IS NOT NULL",
+        (host,)
+    ).rowcount:
+        audit(con, "hub", "host_ceiling_reset", tier=DEFAULT_TIER_CEILING, target=host,
+              detail=f"reset to {DEFAULT_TIER_CEILING} ({reason})")
+    return {"rejected": rejected, "failed": failed}
+
+
+def mark_host_invite(host: str) -> dict:
     with _con() as con:
+        closed = _sweep_host_on_invite_change(con, host, "invite_replaced")
         con.execute("INSERT OR REPLACE INTO host_invites VALUES (?,?)", (host, now()))
         audit(con, "human", "host_invite", target=host)
+    return closed
 
 
-def unmark_host_invite(host: str) -> None:
+def unmark_host_invite(host: str, *, reason: str = "invite_revoked") -> dict:
     with _con() as con:
+        closed = _sweep_host_on_invite_change(con, host, reason)
         if con.execute("DELETE FROM host_invites WHERE name=?", (host,)).rowcount:
             audit(con, "human", "host_invite_removed", target=host)
+    return closed
 
 
 def is_host_invite(host: str) -> bool:
@@ -503,6 +646,9 @@ def list_hosts() -> list[dict]:
             h["labels"] = json.loads(h["labels"]) if h["labels"] else {}
             if h["tier_ceiling"] is None:
                 h["tier_ceiling"] = DEFAULT_TIER_CEILING
+            h["queued_commands"] = con.execute(
+                "SELECT COUNT(*) FROM host_commands WHERE host=? AND state='queued'",
+                (h["name"],)).fetchone()[0]
             # Meta counts only when it was written by the same heartbeat as the
             # host_agents row, so anything from before a rollback is ignored.
             h["agents"] = _rows(con.execute(
@@ -541,11 +687,417 @@ def list_status() -> list[dict]:
     return rows
 
 
-def forget_host(host: str) -> bool:
-    """Human only: remove a host from the status view and cut it off. Its host
-    invite is revoked, so it can't re-register; to bring the machine back, create
-    a new one (relay invite <host> --host). The audit log keeps its history."""
+# ---------------------------------------------------------------- commands
+# Human-only command queue (spec sections 5, 7, 9). None of these functions
+# are exposed over REST or MCP: only the human CLI calls them.
+
+def _new_command_id() -> str:
+    return f"cmd_{secrets.token_hex(12)}"
+
+
+def _cmd_row(row) -> dict:
+    d = dict(row)
+    d["args"] = json.loads(d["args"]) if d.get("args") else {}
+    return d
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _bounded(value: str, field: str, limit: int) -> str:
+    """Refuse a string over `limit` UTF-8 bytes. Never truncate: a shortened
+    argument would not be the one the issuer wrote."""
+    size = _utf8_len(value)
+    if size > limit:
+        raise HostError("bad_request",
+                        f"{field} may be at most {limit} bytes of UTF-8 ({size} given).")
+    return value
+
+
+def _chars(value: str, field: str, limit: int) -> str:
+    """Refuse a name over `limit` characters. Never truncate: a shortened
+    name would point at a different agent."""
+    n = len(value)
+    if n > limit:
+        raise HostError("bad_request",
+                        f"{field} may be at most {limit} characters ({n} given).")
+    return value
+
+
+def _whole_timeout(value) -> int:
+    """timeout_s is a whole number of seconds, so a host can decode it as an int."""
+    if isinstance(value, bool):
+        number = None
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, int):
+        number = value
+    else:
+        number = None
+    if number is None or not (TIMEOUT_MIN_S <= number <= TIMEOUT_MAX_S):
+        raise HostError(
+            "bad_request",
+            f"timeout_s must be a whole number of seconds from {TIMEOUT_MIN_S} "
+            f"to {TIMEOUT_MAX_S}.")
+    return number
+
+
+def _validate_command_args(action: str, args: dict | None) -> tuple[dict, str | None, str | None]:
+    """Validate action and args against spec section 5. Returns (clean_args, agent, escalation_id)."""
+    if action not in COMMAND_ACTIONS:
+        raise HostError("bad_request",
+                        f"Unknown action {action!r}; valid actions: {', '.join(COMMAND_ACTIONS)}.")
+    if args is None:
+        raw = {}
+    elif not isinstance(args, dict):
+        raise HostError("bad_request", "args must be an object.")
+    else:
+        raw = dict(args)
+
+    def check_keys(allowed: set[str]) -> None:
+        extra = sorted(set(raw) - allowed)
+        if extra:
+            raise HostError("bad_request",
+                            f"Unexpected argument(s) for '{action}': {', '.join(extra)}.")
+
+    def req_str(key: str) -> str:
+        val = raw.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise HostError("bad_request", f"'{action}' requires a non-empty string '{key}'.")
+        return val
+
+    def req_name(key: str) -> str:
+        return _chars(req_str(key), key, NAME_MAX_CHARS)
+
+    if action == "status.get":
+        check_keys(set())
+        return {}, None, None
+
+    if action in ("agent.wake", "agent.interrupt", "agent.stop"):
+        check_keys({"agent"})
+        ag = req_name("agent")
+        return {"agent": ag}, ag, None
+
+    if action == "agent.prompt":
+        check_keys({"agent", "text", "timeout_s"})
+        ag = req_name("agent")
+        text = raw.get("text")
+        if not isinstance(text, str) or len(text) == 0:
+            raise HostError("bad_request", "'agent.prompt' requires a non-empty string 'text'.")
+        if len(text.encode("utf-8")) > PROMPT_MAX_BYTES:
+            raise HostError("bad_request",
+                            f"agent.prompt text may be at most {PROMPT_MAX_BYTES} UTF-8 bytes.")
+        clean: dict = {"agent": ag, "text": text}
+        if "timeout_s" in raw and raw["timeout_s"] is not None:
+            clean["timeout_s"] = _whole_timeout(raw["timeout_s"])
+        return clean, ag, None
+
+    if action == "agent.start":
+        check_keys({"agent", "harness", "mode", "cwd", "args"})
+        ag = req_name("agent")
+        harness = req_name("harness")
+        mode = raw.get("mode")
+        if not isinstance(mode, str) or mode not in START_MODES:
+            raise HostError("bad_request",
+                            f"'agent.start' requires mode in {START_MODES}, got {mode!r}.")
+        clean = {"agent": ag, "harness": harness, "mode": mode}
+        if "cwd" in raw and raw["cwd"] is not None:
+            cwd = raw["cwd"]
+            if not isinstance(cwd, str) or not cwd.strip():
+                raise HostError("bad_request", "cwd must be a non-empty string.")
+            clean["cwd"] = cwd
+        if "args" in raw and raw["args"] is not None:
+            a_list = raw["args"]
+            if not isinstance(a_list, list) or not all(isinstance(x, str) for x in a_list):
+                raise HostError("bad_request", "args must be a list of strings.")
+            if len(a_list) > START_ARGS_MAX_COUNT:
+                raise HostError(
+                    "bad_request",
+                    f"agent.start args may list at most {START_ARGS_MAX_COUNT} values "
+                    f"({len(a_list)} given).")
+            for i, item in enumerate(a_list):
+                _bounded(item, f"args[{i}]", START_ARG_MAX_BYTES)
+            clean["args"] = list(a_list)
+        return clean, ag, None
+
+    # action == "agent.answer"
+    check_keys({"escalation_id", "option", "text"})
+    esc_id = req_str("escalation_id")
+    if len(esc_id) > ESCALATION_ID_MAX_CHARS:
+        raise HostError("bad_request",
+                        f"escalation_id may be at most {ESCALATION_ID_MAX_CHARS} characters.")
+    clean = {"escalation_id": esc_id}
+    opt = raw.get("option")
+    text = raw.get("text")
+    if opt is not None:
+        if not isinstance(opt, str) or not OPTION_ID_RE.match(opt):
+            raise HostError("bad_request",
+                            "option must be 1-64 characters matching [a-z0-9_-].")
+        clean["option"] = opt
+    if text is not None:
+        if not isinstance(text, str) or len(text) == 0:
+            raise HostError("bad_request", "text must be a non-empty string.")
+        if len(text) > ANSWER_TEXT_MAX_CHARS:
+            raise HostError("bad_request",
+                            f"agent.answer text may be at most {ANSWER_TEXT_MAX_CHARS} characters.")
+        clean["text"] = text
+    if "option" not in clean and "text" not in clean:
+        raise HostError("bad_request", "'agent.answer' requires 'option' or 'text'.")
+    return clean, None, esc_id
+
+
+def queue_command(
+    host: str,
+    action: str,
+    args: dict | None = None,
+    *,
+    issued_by: str,
+    expires_in: int | float | None = None,
+    expires_at: str | None = None,
+    escalation_id: str | None = None,
+    agent: str | None = None,
+) -> dict:
+    """Validate and enqueue a command for a registered host.
+
+    issued_by is required and has no default: the caller passes the actor.
+    The actor needs the 'commands.issue' capability (seeded on the owner class).
+    """
+    _check_issue(issued_by, "command_queued", host)
+    clean_args, arg_agent, arg_esc_id = _validate_command_args(action, args)
+    tier = COMMAND_ACTIONS[action]
+    target_agent = arg_agent if arg_agent is not None else agent
+    if isinstance(target_agent, str) and arg_agent is None:
+        target_agent = _chars(target_agent, "agent", NAME_MAX_CHARS)
+    esc_id = arg_esc_id if arg_esc_id is not None else escalation_id
+
+    if expires_in is not None and expires_at is not None:
+        raise HostError("bad_request", "Pass either expires_in or expires_at, not both.")
+    issued_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    issued_at = issued_dt.isoformat(timespec="seconds")
+    max_exp_dt = issued_dt + timedelta(seconds=COMMAND_TTL_SECONDS)
+    if expires_in is not None:
+        if isinstance(expires_in, bool) or not isinstance(expires_in, (int, float)) or expires_in <= 0:
+            raise HostError("bad_request", "expires_in must be a positive number of seconds.")
+        exp_dt = min(issued_dt + timedelta(seconds=expires_in), max_exp_dt)
+    elif expires_at is not None:
+        try:
+            req_dt = datetime.fromisoformat(expires_at)
+        except (TypeError, ValueError):
+            raise HostError("bad_request", f"Invalid expires_at timestamp: {expires_at!r}.")
+        if req_dt.tzinfo is None:
+            raise HostError("bad_request", "expires_at must include a timezone offset.")
+        req_dt = req_dt.astimezone(timezone.utc).replace(microsecond=0)
+        if req_dt <= issued_dt:
+            raise HostError("bad_request", "expires_at must be in the future.")
+        exp_dt = min(req_dt, max_exp_dt)
+    else:
+        exp_dt = max_exp_dt
+    exp_str = exp_dt.isoformat(timespec="seconds")
+
+    cmd_id = _new_command_id()
     with _con() as con:
+        con.execute("BEGIN IMMEDIATE")
+        host_row = con.execute(
+            "SELECT name, actions, tier_ceiling, last_fetch_at FROM hosts WHERE name=?",
+            (host,)).fetchone()
+        if host_row is None:
+            raise HostError("unknown_host", f"Host '{host}' is not registered.")
+        is_host = con.execute(
+            "SELECT 1 FROM host_invites WHERE name=?", (host,)).fetchone()
+        inv = con.execute(
+            "SELECT token_hash FROM invites WHERE agent=?", (host,)).fetchone()
+        if not is_host or inv is None:
+            raise HostError("unauthorized",
+                            f"Host '{host}' has no active host invite.", 403)
+        invite_hash = inv["token_hash"]
+
+        advertised = _json_list(host_row["actions"]) or []
+        if action not in advertised:
+            raise HostError("unsupported_action",
+                            f"Host '{host}' does not advertise action '{action}'.")
+
+        ceiling = (host_row["tier_ceiling"] if host_row["tier_ceiling"] is not None
+                   else DEFAULT_TIER_CEILING)
+        if tier != 4 and tier > ceiling:
+            raise HostError(
+                "unauthorized",
+                f"Action '{action}' requires tier {tier}, but host '{host}' has tier "
+                f"ceiling {ceiling}. Raise it with: relay host-ceiling {host} {tier}",
+                403)
+
+        queued_count = con.execute(
+            "SELECT COUNT(*) FROM host_commands WHERE host=? AND state='queued'",
+            (host,)).fetchone()[0]
+        if queued_count >= MAX_QUEUED_COMMANDS_PER_HOST:
+            raise HostError(
+                "rate_limited",
+                f"Host '{host}' already has {MAX_QUEUED_COMMANDS_PER_HOST} queued commands "
+                f"(the per-host limit); wait for delivery or cancel queued commands.",
+                429)
+
+        con.execute(
+            """INSERT INTO host_commands (
+                   id, host, invite_hash, agent, action, tier, args,
+                   issued_by, issued_at, expires_at, state, escalation_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?, 'queued', ?)""",
+            (cmd_id, host, invite_hash, target_agent, action, tier,
+             json.dumps(clean_args), issued_by, issued_at, exp_str, esc_id))
+        target = f"{host}/{target_agent}" if target_agent else host
+        audit(con, issued_by, "command_queued", tier=tier, target=target,
+              result="queued",
+              detail=f"id={cmd_id} action={action} expires_at={exp_str}",
+              actor_class=_issuer_class(con, issued_by))
+        row = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
+    return _cmd_row(row)
+
+
+def set_tier_ceiling(host: str, ceiling: int, *, actor: str) -> dict:
+    """Set a host's tier_ceiling (1-3). Requires 'commands.issue'; no default actor.
+
+    Lowering it rejects queued commands above the new ceiling (except tier 4).
+    Each closure is audited and returned for the CLI to print. No alert.
+    """
+    _check_issue(actor, "host_ceiling", host)
+    if type(ceiling) is not int or not (TIER_CEILING_MIN <= ceiling <= TIER_CEILING_MAX):
+        raise HostError(
+            "bad_request",
+            f"tier_ceiling must be an integer between {TIER_CEILING_MIN} and {TIER_CEILING_MAX}.")
+    with _con() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT tier_ceiling FROM hosts WHERE name=?", (host,)).fetchone()
+        if row is None:
+            raise HostError("unknown_host", f"Host '{host}' is not registered.")
+        old_ceiling = (row["tier_ceiling"] if row["tier_ceiling"] is not None
+                       else DEFAULT_TIER_CEILING)
+        con.execute("UPDATE hosts SET tier_ceiling=? WHERE name=?", (ceiling, host))
+        audit(con, actor, "host_ceiling", tier=ceiling, target=host,
+              detail=f"{old_ceiling} -> {ceiling}",
+              actor_class=_issuer_class(con, actor))
+
+        ts = now()
+        rejected_ids = []
+        for r in con.execute(
+            "SELECT id, action, tier, agent FROM host_commands "
+            "WHERE host=? AND state='queued' AND tier > ? AND tier != 4 ORDER BY rowid",
+            (host, ceiling)
+        ).fetchall():
+            con.execute(
+                "UPDATE host_commands SET state='closed', completed_at=?, "
+                "outcome='rejected', reason='ceiling_lowered' "
+                "WHERE id=? AND state='queued'",
+                (ts, r["id"]))
+            target = f"{host}/{r['agent']}" if r["agent"] else host
+            audit(con, "hub", "command_rejected", tier=r["tier"], target=target,
+                  result="rejected",
+                  detail=f"id={r['id']} action={r['action']} reason=ceiling_lowered")
+            rejected_ids.append(r["id"])
+    return {"host": host, "old_ceiling": old_ceiling, "tier_ceiling": ceiling,
+            "rejected_commands": rejected_ids}
+
+
+def cancel_command(cmd_id: str, *, actor: str) -> dict:
+    """Cancel a queued command. Requires 'commands.issue'; no default actor.
+
+    Delivered or closed commands cannot be cancelled. The CLI prints the
+    closed command; this sends no alert.
+    """
+    _check_issue(actor, "command_cancelled", cmd_id)
+    with _con() as con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
+        if row is None:
+            raise HostError("bad_request", f"Unknown command '{cmd_id}'.")
+        if row["state"] != "queued":
+            raise HostError(
+                "bad_request",
+                f"Command '{cmd_id}' cannot be cancelled (state is '{row['state']}'). "
+                "Only queued commands can be cancelled.")
+        ts = now()
+        con.execute(
+            "UPDATE host_commands SET state='closed', completed_at=?, "
+            "outcome='rejected', reason='cancelled' WHERE id=? AND state='queued'",
+            (ts, cmd_id))
+        target = f"{row['host']}/{row['agent']}" if row["agent"] else row["host"]
+        audit(con, actor, "command_cancelled", tier=row["tier"], target=target,
+              result="rejected",
+              detail=f"id={cmd_id} action={row['action']} reason=cancelled",
+              actor_class=_issuer_class(con, actor))
+        updated = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
+    return _cmd_row(updated)
+
+
+def get_command(cmd_id: str) -> dict | None:
+    """Return one command by id, or None if not found."""
+    with _con() as con:
+        row = con.execute("SELECT * FROM host_commands WHERE id=?", (cmd_id,)).fetchone()
+    return _cmd_row(row) if row else None
+
+
+def list_commands(host: str | None = None, *, open_only: bool = False,
+                  limit: int = 50) -> list[dict]:
+    """List commands in issue order (most recent rows up to limit)."""
+    clauses, params = [], []
+    if host is not None:
+        clauses.append("host=?")
+        params.append(host)
+    if open_only:
+        clauses.append("state IN ('queued', 'delivered')")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(limit, 1000)))
+    with _con() as con:
+        rows = con.execute(
+            f"SELECT * FROM host_commands {where} ORDER BY rowid DESC LIMIT ?",
+            params).fetchall()
+    return [_cmd_row(r) for r in reversed(rows)]
+
+
+def expire_commands(now_ts: str | None = None) -> list[str]:
+    """Close queued commands whose expires_at has passed.
+
+    Audits every closure and sends one summary alert for the sweep (expiry
+    is the hub-initiated closure, with nobody at the CLI). Does zero writes
+    when nothing is due. Called by the watchdog and CLI.
+    """
+    ts = now_ts or now()
+    with _con() as con:
+        due = con.execute(
+            "SELECT id, host, agent, action, tier, expires_at FROM host_commands "
+            "WHERE state='queued' AND expires_at <= ? ORDER BY rowid",
+            (ts,)).fetchall()
+        if not due:
+            return []
+        expired = []
+        for r in due:
+            if con.execute(
+                "UPDATE host_commands SET state='closed', completed_at=?, "
+                "outcome='expired', reason='ttl_expired' "
+                "WHERE id=? AND state='queued'",
+                (ts, r["id"])
+            ).rowcount:
+                target = f"{r['host']}/{r['agent']}" if r["agent"] else r["host"]
+                audit(con, "hub", "command_expired", tier=r["tier"], target=target,
+                      result="expired",
+                      detail=f"id={r['id']} action={r['action']} expires_at={r['expires_at']}")
+                expired.append(r)
+        if expired:
+            parts = ", ".join(
+                f"{r['id']} ({r['action']} on '{r['host']}')" for r in expired)
+            noun = "command" if len(expired) == 1 else "commands"
+            _alert(con, f"{len(expired)} queued {noun} expired before delivery: {parts}.")
+    return [r["id"] for r in expired]
+
+
+def forget_host(host: str) -> dict:
+    """Remove a host from the status view and cut it off. Its host invite is
+    revoked, so it can't re-register; to bring the machine back, create a new
+    one (relay invite <host> --host). The audit log keeps its history.
+
+    Returns forgotten plus the commands the sweep closed (audited, not
+    alerted) so the CLI can print them.
+    """
+    with _con() as con:
+        closed = _sweep_host_on_invite_change(con, host, "host_forgotten")
         gone = con.execute("DELETE FROM hosts WHERE name=?", (host,)).rowcount > 0
         con.execute("DELETE FROM host_agents WHERE host=?", (host,))
         con.execute("DELETE FROM host_agent_meta WHERE host=?", (host,))
@@ -556,13 +1108,14 @@ def forget_host(host: str) -> bool:
                   detail="host invite revoked" if was_host else "")
     if was_host:
         revoke_invite(host)
-    return gone or was_host
+    return {"forgotten": gone or was_host, **closed}
 
 
 def run_watchdog(stop_event, every: float = 15.0) -> None:
-    """Background loop for the HTTP server: check for dropped hosts periodically."""
+    """Background loop for the HTTP server: check for dropped hosts and expired commands."""
     while not stop_event.wait(every):
         try:
             check_dropoffs()
+            expire_commands()
         except Exception as e:  # keep the watchdog alive
             print(f"[watchdog] {e}", flush=True)
