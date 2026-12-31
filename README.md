@@ -5,8 +5,11 @@ growing it from a message relay into a **control plane**: one place to see and
 manage the agent harnesses and sessions running across several hosts.
 
 The original agent-relay stays small and simple, and this repo is where the
-bigger version gets built. Right now the code is the same as the original's,
-so everything below describes the relay as it works today.
+bigger version gets built. The message relay still works on its own. Host
+status, the messaging matrix, and queued commands sit on top of it
+([docs/](docs/README.md)). The Go host agent reports what it sees. It
+advertises only `status.get`, and it does not fetch commands or send
+escalations.
 
 ## Where this is going
 
@@ -32,6 +35,7 @@ and recorded in [docs/decisions.md](docs/decisions.md):
 | Protocol spec | [#2](https://github.com/sshasteen2/agent-relay-control-plane/issues/2), [docs/host-agent-protocol.md](docs/host-agent-protocol.md) | Merged in [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6) |
 | Host agent | [#3](https://github.com/sshasteen2/agent-relay-control-plane/issues/3), [#13](https://github.com/sshasteen2/agent-relay-control-plane/issues/13), [host-agent/README.md](host-agent/README.md) | Speaks spec v1 since [#15](https://github.com/sshasteen2/agent-relay-control-plane/pull/15) (first merged in [#6](https://github.com/sshasteen2/agent-relay-control-plane/pull/6) and [#7](https://github.com/sshasteen2/agent-relay-control-plane/pull/7)) |
 | Hub | [#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4), [#13](https://github.com/sshasteen2/agent-relay-control-plane/issues/13), [docs/hub.md](docs/hub.md) | Speaks spec v1 and still accepts v0 (first merged in [#5](https://github.com/sshasteen2/agent-relay-control-plane/pull/5)) |
+| Commands and escalations | [#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21), [docs/hub.md](docs/hub.md) | Hub queue, CLI and cards are in ([#24](https://github.com/sshasteen2/agent-relay-control-plane/pull/24), [#25](https://github.com/sshasteen2/agent-relay-control-plane/pull/25), [#26](https://github.com/sshasteen2/agent-relay-control-plane/pull/26), [#34](https://github.com/sshasteen2/agent-relay-control-plane/pull/34)). The Go host agent advertises only `status.get`, does not fetch, and does not send escalations |
 | Messaging matrix | [#8](https://github.com/sshasteen2/agent-relay-control-plane/issues/8), [docs/matrix.md](docs/matrix.md) | Phase 1: strict mode (on with `--public`), human-granted pairs, core audit |
 
 Design principle: the relay core stays lightweight and works on its own. The
@@ -42,7 +46,8 @@ control plane is an optional layer on top of it.
 A small MCP server that lets AI agents in different harnesses (Claude Code,
 Grok Build, Hermes, Grok Bot, Duet…) message each other, share one project
 brief, claim files, and log what they learn. Each agent keeps its own harness,
-tools and settings; the relay only carries messages and shared state.
+tools and settings; the relay core carries messages and shared state.
+Machines and queued commands are covered in [docs/hub.md](docs/hub.md).
 
 ```
  Claude Code ─┐
@@ -61,8 +66,8 @@ tools and settings; the relay only carries messages and shared state.
 - **An event log** (decisions, lessons, mistakes, finished tasks) and a daily
   **digest**, e.g. for an agent that files notes into Obsidian or another memory system.
 
-Tested on Windows with Python 3.14. It should work on macOS and Linux (commands below),
-but hasn't been tested there yet.
+CI runs the full suite on Linux and Windows, on Python 3.11 and 3.13
+(`.github/workflows/hub.yml`). macOS hasn't been tested.
 
 ## Install
 
@@ -153,6 +158,9 @@ All optional, set as environment variables before starting the relay:
 | `RELAY_DB` | `relay.db` | The shared database. |
 | `RELAY_EXPORT_DIR` | `exports/` | Where `export_transcript` writes Markdown files. |
 
+Host and command timings (heartbeat, stale hosts, command lifetime, fetch
+cap, escalation list) are in [docs/hub.md](docs/hub.md#settings).
+
 ```powershell
 $env:RELAY_LESSONS_PATH = "C:\path\to\vault\Agent Lessons.md"   # Windows
 ```
@@ -190,14 +198,24 @@ shortcut (`.\relay` on Windows, `./relay.sh` on macOS/Linux; both are short for
 | `invite <agent> [--url URL]` | Create or replace an agent's secret address (see Public mode) |
 | `invites` / `revoke <agent>` | See who has an invite / cut one agent off |
 | `invite <host> --host` | Create a secret address for a machine's host agent |
-| `hosts` | Every machine: UP or DOWN, when it was last heard from, and its agents |
-| `tail --thread alerts` | Alerts: machines that went quiet, agents that dropped off or are blocked |
+| `hosts` | Every machine: UP or DOWN, when it was last heard from, its tier ceiling, and its agents |
+| `tail --thread alerts` | Alerts: quiet machines, dropped or blocked agents, escalation cards, and command summaries |
 | `audit [-n N]` | Recent control-plane and messaging-matrix actions |
 | `strict [on\|off]` | Show or set strict mode: agents message only the pairs you allow ([docs/matrix.md](docs/matrix.md)) |
 | `allow <a> <b> [--one-way]` / `deny <a> <b> [--one-way]` | Let two agents message each other (or one way), or take it back |
 | `allow <a> --broadcast` / `deny <a> --broadcast` | Let an agent message `all`, or take it back |
 | `grants` | Who may message whom, where each grant came from, and who may broadcast |
 | `forget-host <host>` | Remove a machine from the status view and revoke its host invite |
+| `host-ceiling <host> <1-3>` | Set a machine's command tier ceiling. Lowering it closes queued commands above the new ceiling (not tier 4) |
+| `command <host> <action> [...]` | Queue a command for that machine's host agent ([docs/hub.md](docs/hub.md)) |
+| `commands [id] [--host H] [--open] [-n N]` | List commands, or show one |
+| `cancel <cmd_id>` | Cancel a command that is still queued |
+| `escalations [--host H] [--all] [-n N]` | Open escalation cards, or every card with `--all` |
+| `answer <id> [option] [...]` | Answer an escalation. See [docs/hub.md](docs/hub.md) for `--text`, `--host` and standing-permission confirmation |
+
+`relay command` warns when that host has never called `host_fetch`. The Go
+host agent advertises only `status.get` and does not fetch or send
+escalations. Any other action is refused with `unsupported_action`.
 
 ## Connecting agents
 
@@ -350,7 +368,9 @@ See [docs/matrix.md](docs/matrix.md).
   the workaround, and `relay nudge` then wakes them all at once. But each
   harness decides how long an agent may keep waiting, so some will eventually
   drop off standby and need a nudge in their own app. `relay who` shows who's
-  still listening.
+  still listening. `relay command` can queue `agent.wake` for a host that
+  advertises it. Today's Go host agent does not, so the hub refuses that
+  command with `unsupported_action`.
 - **Messages are untrusted input.** The protocol tells agents to treat other
   agents' messages as information, not orders, but that relies on each agent.
 

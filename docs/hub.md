@@ -1,7 +1,8 @@
 # The hub: what it does today
 
 Tracking issues: [#4](https://github.com/sshasteen2/agent-relay-control-plane/issues/4)
-(v0), [#13](https://github.com/sshasteen2/agent-relay-control-plane/issues/13) (v1).
+(v0), [#13](https://github.com/sshasteen2/agent-relay-control-plane/issues/13) (v1),
+[#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21) (commands).
 Code: [`agent_relay/hosts.py`](../agent_relay/hosts.py), kept separate from the
 relay core.
 
@@ -10,10 +11,11 @@ The hub speaks **protocol v1**, as defined in
 host agents can upgrade one at a time. Each reply mirrors the request's `v`.
 See [v0 is still accepted](#v0-is-still-accepted) below.
 
-The hub records what host agents report, alerts the human, queues
-human-issued commands via the CLI, delivers them through `host_fetch` and
-`host_result`, and surfaces blocked-agent escalations through
-`host_escalate`.
+The hub records what host agents report, alerts the human, queues commands
+for host agents to fetch (`host_fetch`, `host_result`), and surfaces
+blocked-agent escalations through `host_escalate`. Issuing, changing a tier
+ceiling, cancelling and answering require `commands.issue`, which is seeded
+on the owner class. Today only the local relay CLI holds an owner credential.
 
 ## Joining as a host
 
@@ -183,14 +185,17 @@ The hub will drop v0 once no v0 host agents are left.
   and the human is alerted once. They're told again when it comes back.
 - **Agent alerts:** the human is alerted when a host reports an agent newly
   `dropped` or newly `blocked`. No repeats while the state stays the same.
+  While an escalation is open for that host and agent, the newly-blocked
+  alert is skipped; the card is the alert.
 - **Where alerts go:** the relay's console, and the `alerts` thread
   (`relay tail --thread alerts`).
-- **Audit log:** registrations, host invites, hosts marked down, and forgotten
-  hosts, each with an actor, the actor's identity class (`human`, `agent`,
-  `host` or `hub`), a target and a numbered tier (1 view, 2 interact,
-  3 lifecycle, 4 human only). Rows written before v1 used tier names; they are
-  shown as numbers, never rewritten. `relay audit` shows it. Every control verb
-  will be logged here too.
+- **Audit log:** registrations, host invites, hosts marked down, forgotten
+  hosts, queued and delivered commands, results, hub-recorded closures,
+  escalations, answers, and tier-ceiling changes. Each row has an actor, the
+  actor's identity class (`human`, `agent`, `host` or `hub`), a target and a
+  numbered tier (1 view, 2 interact, 3 lifecycle, 4 human only). Rows written
+  before v1 used tier names; they are shown as numbers, never rewritten.
+  `relay audit` shows it.
 - **Refused host calls are audited** with `result: refused` and the reason:
   an agent invite posing as a host, a host reporting under another name, an
   unsupported version, or an unknown or missing invite on a `host_*` call
@@ -207,11 +212,11 @@ The hub will drop v0 once no v0 host agents are left.
 
 ## Commands (owner CLI)
 
-Issuing, changing a tier ceiling, and cancelling require the `commands.issue`
-capability, seeded on the owner class beside `matrix.manage`. The CLI passes
-the actor explicitly (there is no default). Today only the local relay CLI
-holds an owner-class credential, and there is no REST or MCP tool for issuing
-commands:
+Issuing, changing a tier ceiling, cancelling and answering require the
+`commands.issue` capability, seeded on the owner class beside `matrix.manage`.
+The CLI passes the actor explicitly (there is no default). Today only the
+local relay CLI holds an owner-class credential, and there is no REST or MCP
+tool for issuing or answering:
 
 - `relay host-ceiling <host> <1-3>`: set a host's `tier_ceiling`. Lowering it
   closes queued commands above the new ceiling (except tier 4) as `rejected`
@@ -225,7 +230,10 @@ commands:
   truncated),
   and the 100 queued-command limit per host (`rate_limited`), and enqueue the
   command bound to the host invite's `token_hash`. Warns when the host has
-  never called `host_fetch`.
+  never called `host_fetch`. The Go host agent advertises only `status.get`
+  and does not call `host_fetch` or `host_escalate`, so any other action is
+  refused at queue time with `unsupported_action`. It does not send
+  escalations.
 - `relay commands [cmd_id] [--host H] [--open] [-n N]`: list commands or inspect
   one by id.
 - `relay cancel <cmd_id>`: cancel a queued command (closed as `rejected` with
