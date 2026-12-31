@@ -410,11 +410,15 @@ generic card with `"kind": "blocked"` and options from `wake`,
   `timeout_s`). `submitted-unknown` is never retried automatically; a
   human decides whether to resend.
 - **Hub-recorded outcomes.** When a command cannot be delivered, the hub
-  closes it directly and audits every closure. Expiry, the one
-  hub-initiated closure, sends one summary alert per sweep. Lowering a
-  ceiling, replacing or revoking an invite, forgetting a host, and
-  cancelling print what they closed and send no alert; a delivered
-  command closed that way says the action may have run:
+  closes it directly and audits every closure. Alerts are for what the
+  hub does with nobody present, one summary for each of those moments:
+  the watchdog's expiry sweep sends one summary, and each batch a fetch
+  checks sends one summary for the commands that batch closes (expired,
+  unsupported, over the ceiling, or an invite mismatch), in the same
+  transaction as those closures, rather than one alert per command.
+  Lowering a ceiling, replacing or revoking an invite,
+  forgetting a host, and cancelling print what they closed and send no
+  alert; a delivered command closed that way says the action may have run:
   - `expired`: `expires_at` or TTL passed (at fetch or by the watchdog).
   - `rejected` (with reason): `tier_ceiling` lowered (`ceiling_lowered`),
     invite revoked or replaced (re-invited), host forgotten, or command
@@ -422,13 +426,20 @@ generic card with `"kind": "blocked"` and options from `wake`,
   - `unsupported`: the host no longer advertises the action at fetch.
   - `failed`: a command already `delivered` without a result when the
     host's invite is revoked (the action may have run).
+  A command whose host row is gone, whose invite is gone, or whose invite
+  hash no longer matches is closed by the same watchdog without an alert:
+  still queued as `rejected` (`host_forgotten`, `invite_revoked`, or
+  `invite_replaced`), already delivered as `failed`.
 - **Expiry.** Undelivered commands live for `RELAY_COMMAND_TTL_SECONDS`
   (default 3600). The issuer may pass a shorter `--expires`, never a
   longer one, so `expires_at = min(requested, issued + TTL)`. Expired
   commands are never delivered late: enforced at fetch and by the hub's
-  watchdog, which closes them as `expired` and sends one summary alert
-  for the sweep. The hub's fetch-time check is authoritative; the host
-  does not enforce `expires_at` itself (host clocks skew and lie, §4).
+  watchdog. The watchdog sends one summary alert for the sweep. A fetch
+  that finds commands already expired closes them and includes them in
+  that batch's summary, written before the long poll waits or returns.
+  The hub's fetch-time check is
+  authoritative; the host does not enforce `expires_at` itself (host
+  clocks skew and lie, §4).
 - **Idempotent acks.** `host_result` is idempotent: re-sending a result
   for the same command id changes nothing and echoes the stored outcome.
 
