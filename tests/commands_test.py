@@ -351,6 +351,19 @@ async def main():
                                     {"escalation_id": "e" * 129, "option": "yes"}),
         code="bad_request",
     )
+    e_both = expect_host_error(
+        "agent.answer refuses both option and text",
+        lambda: queue(H1, "agent.answer",
+                      {"escalation_id": "esc_2", "option": "yes", "text": "also"}),
+        code="bad_request",
+    )
+    check("agent.answer both-fields message says to pass either",
+          e_both is not None and "Pass either an option or --text" in str(e_both), e_both)
+    c_text_only = queue(H1, "agent.answer", {"escalation_id": "esc_2", "text": "just text"})
+    check("agent.answer still accepts text without an option",
+          c_text_only["args"] == {"escalation_id": "esc_2", "text": "just text"},
+          c_text_only)
+    cancel(c_text_only["id"])
 
     # Valid commands across all tiers
     c_s = queue(H1, "status.get", {})
@@ -881,10 +894,13 @@ async def main():
     q_mid = await queue_delayed()
     code_mid, r_mid = await fetch_task
     dt_mid = time.monotonic() - t0
+    # One poll is FETCH_POLL_INTERVAL (1s). The bound stays under the 5s wait so a
+    # fetch that never wakes still fails, with room for a slow Windows runner.
     check("long poll returns early when command arrives mid-wait",
           code_mid == 200 and [c["id"] for c in r_mid["commands"]] == [q_mid["id"]]
-          and dt_mid < 2.0,
-          (code_mid, r_mid, round(dt_mid, 2)))
+          and hosts.FETCH_POLL_INTERVAL == 1.0
+          and dt_mid < 4.0,
+          (code_mid, r_mid, round(dt_mid, 2), hosts.FETCH_POLL_INTERVAL))
 
     t0 = time.monotonic()
     code_to, r_to = await asyncio.to_thread(
@@ -954,11 +970,13 @@ async def main():
         con.execute("UPDATE host_commands SET invite_hash='stale-hash' WHERE id=?",
                     (c_inv_f["id"],))
     code, r = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
-    check("invite_hash mismatch rejected at fetch and never delivered",
+    check("invite_hash mismatch rejected at fetch as invite_replaced and never delivered",
           code == 200 and r["commands"] == []
           and hosts.get_command(c_inv_f["id"])["outcome"] == "rejected"
-          and hosts.get_command(c_inv_f["id"])["reason"] == "invite_mismatch",
-          (code, r, hosts.get_command(c_inv_f["id"])))
+          and hosts.get_command(c_inv_f["id"])["reason"] == "invite_replaced"
+          and any("invite_replaced" in m for m in alerts_about(c_inv_f["id"]))
+          and not any("invite_mismatch" in m for m in alerts_about(c_inv_f["id"])),
+          (code, r, hosts.get_command(c_inv_f["id"]), alerts_about(c_inv_f["id"])))
 
     # 17c. Ceiling lowered (even if queued row remained) -> rejected at fetch; tier 4 still delivers
     ceiling(HF, 2)
@@ -1062,6 +1080,21 @@ async def main():
           and stored_idem["outcome"] == "applied" and stored_idem["detail"] == "done",
           (code1, rr1, code2, rr2, stored_idem))
 
+    # reason 200 / detail 2000 are Unicode characters (Python len), and longer is cut.
+    c_cut = queue(HF, "status.get", {})
+    http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    code, rr = http_post(f"/a/{tf}/api/host_result", {
+        "v": 1, "id": c_cut["id"], "outcome": "failed",
+        "reason": "é" * 201, "detail": "é" * 2001,
+    })
+    stored_cut = hosts.get_command(c_cut["id"])
+    check("host_result cuts reason to 200 characters and detail to 2000",
+          code == 200 and stored_cut["reason"] == "é" * 200
+          and stored_cut["detail"] == "é" * 2000
+          and len(stored_cut["reason"]) == 200 and len(stored_cut["detail"]) == 2000,
+          (code, rr, None if stored_cut["reason"] is None else len(stored_cut["reason"]),
+           None if stored_cut["detail"] is None else len(stored_cut["detail"])))
+
     # Refused with bad_request: unknown id, another host's id, undelivered, never-delivered closed, bad outcome
     code, rr = http_post(f"/a/{tf}/api/host_result",
                          {"v": 1, "id": "cmd_does_not_exist", "outcome": "applied"})
@@ -1112,6 +1145,44 @@ async def main():
           code == 200 and rr["outcome"] == "applied"
           and hosts.get_command(c_hf2["id"])["state"] == "closed",
           (code, rr, hosts.get_command(c_hf2["id"])))
+
+    # Two delivered commands share one summary; each is marked once and stays delivered.
+    c_od_a = queue(HF, "status.get", {})
+    c_od_b = queue(HF, "status.get", {})
+    code, fetched_od = http_post(f"/a/{tf}/api/host_fetch", {"v": 1, "wait_seconds": 0})
+    got_od = {c["id"] for c in fetched_od.get("commands", [])}
+    check("both commands for the overdue summary were delivered",
+          code == 200 and {c_od_a["id"], c_od_b["id"]} <= got_od, (code, fetched_od))
+    before_od = alerts_about("no result yet")
+    alerted_pair = hosts.check_overdue_commands(now_ts=overdue_ts)
+    new_od = [m for m in alerts_about("no result yet") if m not in before_od]
+    row_a, row_b = hosts.get_command(c_od_a["id"]), hosts.get_command(c_od_b["id"])
+    check("one overdue sweep sends one summary for two commands",
+          c_od_a["id"] in alerted_pair and c_od_b["id"] in alerted_pair
+          and len(new_od) == 1
+          and c_od_a["id"] in new_od[0] and c_od_b["id"] in new_od[0]
+          and row_a["state"] == "delivered" and row_b["state"] == "delivered"
+          and row_a["overdue_alerted_at"] is not None
+          and row_b["overdue_alerted_at"] is not None,
+          (alerted_pair, new_od, row_a, row_b))
+    overdue_audits = [
+        e for e in hosts.list_audit(300)
+        if e["action"] == "command_result_overdue" and e["actor"] == "hub"
+        and (c_od_a["id"] in (e["detail"] or "") or c_od_b["id"] in (e["detail"] or ""))
+    ]
+    check("overdue summary still audits each command once",
+          len(overdue_audits) == 2, overdue_audits)
+    again_od = hosts.check_overdue_commands(now_ts=overdue_ts)
+    check("overdue sweep does not repeat commands it already summarized",
+          c_od_a["id"] not in again_od and c_od_b["id"] not in again_od
+          and len(alerts_about("no result yet")) == len(before_od) + 1,
+          (again_od, len(alerts_about("no result yet")), len(before_od)))
+    code, rr = http_post(f"/a/{tf}/api/host_result",
+                         {"v": 1, "id": c_od_a["id"], "outcome": "applied"})
+    check("late host_result is accepted for a command inside an overdue summary",
+          code == 200 and rr["outcome"] == "applied"
+          and hosts.get_command(c_od_a["id"])["state"] == "closed",
+          (code, rr, hosts.get_command(c_od_a["id"])))
 
     # MCP round-trip for host_fetch and host_result (plus v0 & agent invite over MCP)
     c_mcp = queue(HF, "status.get", {})

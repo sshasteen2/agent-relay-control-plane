@@ -51,7 +51,7 @@ LABEL_VALUE_LIMIT = 253  # a full DNS name, e.g. a Kubernetes node name
 COMMAND_TTL_SECONDS = int(os.environ.get("RELAY_COMMAND_TTL_SECONDS", "3600"))
 COMMAND_RESULT_ALERT_SECONDS = int(os.environ.get("RELAY_COMMAND_RESULT_ALERT_SECONDS", "600"))
 FETCH_MAX_SECONDS = int(os.environ.get("RELAY_FETCH_MAX_SECONDS", "240"))
-FETCH_POLL_INTERVAL = 0.25
+FETCH_POLL_INTERVAL = 1.0  # seconds between read-only checks while host_fetch waits
 MAX_QUEUED_COMMANDS_PER_HOST = 100
 PROMPT_MAX_BYTES = 8192        # 8 KB UTF-8 bytes (spec section 5)
 # timeout_s is refused outside this range. The host may clamp a value the
@@ -896,6 +896,8 @@ def _validate_command_args(action: str, args: dict | None) -> tuple[dict, str | 
     clean = {"escalation_id": esc_id}
     opt = raw.get("option")
     text = raw.get("text")
+    if opt is not None and text is not None:
+        raise HostError("bad_request", "Pass either an option or --text.")
     if opt is not None:
         if not isinstance(opt, str) or not OPTION_ID_RE.match(opt):
             raise HostError("bad_request",
@@ -1281,6 +1283,7 @@ def _claim_commands(host: str, *, touch_fetch: bool,
     ts = now()
     envelopes: list[dict] = []
     closed: list[str] = []
+    seen_invites: dict[str, tuple[bool, str | None]] = {}
     with _con() as con:
         con.execute("BEGIN IMMEDIATE")
         host_row = con.execute(
@@ -1334,15 +1337,20 @@ def _claim_commands(host: str, *, touch_fetch: bool,
                 closed.append(f"{r['id']} ({r['action']}) expired")
                 continue
             if r["invite_hash"] != invite_hash:
+                # The host row and the invite were both read above, so a stored
+                # hash that no longer matches is the invite_replaced reason
+                # _orphan_command_reason already computes.
+                reason = _orphan_command_reason(
+                    con, host, r["invite_hash"], seen_invites) or "invite_replaced"
                 con.execute(
                     "UPDATE host_commands SET state='closed', completed_at=?, "
-                    "outcome='rejected', reason='invite_mismatch' "
+                    "outcome='rejected', reason=? "
                     "WHERE id=? AND state='queued'",
-                    (ts, r["id"]))
+                    (ts, reason, r["id"]))
                 audit(con, "hub", "command_rejected", tier=r["tier"], target=target,
                       result="rejected",
-                      detail=f"id={r['id']} action={r['action']} reason=invite_mismatch")
-                closed.append(f"{r['id']} ({r['action']}) rejected: invite_mismatch")
+                      detail=f"id={r['id']} action={r['action']} reason={reason}")
+                closed.append(f"{r['id']} ({r['action']}) rejected: {reason}")
                 continue
             if r["tier"] != 4 and r["tier"] > ceiling:
                 con.execute(
@@ -1394,8 +1402,16 @@ def _claim_commands(host: str, *, touch_fetch: bool,
 
 def _has_queued_or_invalid(host: str, expect_hash: str | None = None) -> bool:
     """Read-only poll check: True if host has a queued command or its invite/
-    registration changed while waiting (so the fetch loop should wake up)."""
-    with _con() as con:
+    registration changed while waiting (so the fetch loop should wake up).
+
+    Uses core._db() rather than _con(). host_fetch has already migrated through
+    _con() before it waits, and these reads only touch tables that migration
+    has committed (host_commands, host_invites, invites, hosts). Skipping the
+    hosts schema script and the version read does not change the answer: the
+    check never writes, row access still works, and a missing table would
+    raise instead of looking like an empty queue.
+    """
+    with _db() as con:
         if con.execute(
             "SELECT 1 FROM host_commands WHERE host=? AND state='queued' LIMIT 1",
             (host,)).fetchone():
@@ -1525,12 +1541,14 @@ def host_result(host: str, id: str = "", outcome: str = "", reason: str = "",
 
 
 def check_overdue_commands(now_ts: str | None = None) -> list[str]:
-    """Alert the human once for delivered commands with no host_result past
-    COMMAND_RESULT_ALERT_SECONDS. Commands stay 'delivered' so a late result is
-    still accepted. A command with no hosts row, no invite, or a different
-    invite hash is closed as failed, with the same reason and audit event as
-    _sweep_host_on_invite_change, and without an overdue alert. Does zero
-    writes when nothing is overdue."""
+    """Alert once per sweep for delivered commands with no host_result past
+    COMMAND_RESULT_ALERT_SECONDS. Each command is marked and audited once
+    (overdue_alerted_at); the sweep writes one summary, in this same
+    transaction, and a later sweep does not repeat it. Commands stay
+    'delivered' so a late result is still accepted. A command with no hosts
+    row, no invite, or a different invite hash is closed as failed, with the
+    same reason and audit event as _sweep_host_on_invite_change, and is left
+    out of the summary. Does zero writes when nothing is overdue."""
     now_dt = _parse(now_ts) if now_ts else datetime.now(timezone.utc)
     cutoff = (now_dt - timedelta(seconds=COMMAND_RESULT_ALERT_SECONDS)).isoformat(
         timespec="seconds")
@@ -1561,10 +1579,15 @@ def check_overdue_commands(now_ts: str | None = None) -> list[str]:
                 audit(con, "hub", "command_result_overdue", tier=r["tier"], target=target,
                       result="overdue",
                       detail=f"id={r['id']} action={r['action']} delivered_at={r['delivered_at']}")
-                _alert(con, f"Command {r['id']} ({r['action']} on '{r['host']}') was "
-                            f"delivered at {r['delivered_at']} and has no result yet.")
-                alerted.append(r["id"])
-    return alerted
+                alerted.append(r)
+        if alerted:
+            parts = ", ".join(
+                f"{r['id']} ({r['action']} on '{r['host']}', delivered {r['delivered_at']})"
+                for r in alerted)
+            noun = "command" if len(alerted) == 1 else "commands"
+            verb = "has" if len(alerted) == 1 else "have"
+            _alert(con, f"{len(alerted)} delivered {noun} {verb} no result yet: {parts}.")
+    return [r["id"] for r in alerted]
 
 
 # ---------------------------------------------------------------- escalations
@@ -1675,9 +1698,12 @@ def _validate_escalation_options(kind: str, options) -> list[dict]:
                 f"option {oid!r} label may be at most "
                 f"{ESCALATION_OPTION_LABEL_MAX_CHARS} characters.")
         # Spec section 6: any unknown risk value fails safe as standing-permission.
-        if "risk" not in opt:
+        # An omitted risk is unknown too, except on a generic blocked card, whose
+        # options are a fixed set the hub checks and which stay normal when risk
+        # is left off. Any other kind (only "question" today) fails safe.
+        if opt.get("risk") == "normal":
             risk = "normal"
-        elif opt["risk"] == "normal":
+        elif kind == "blocked" and "risk" not in opt:
             risk = "normal"
         else:
             risk = "standing-permission"
@@ -1970,6 +1996,8 @@ def answer_escalation(
         kind = row["kind"]
 
         if kind == "question":
+            if option is not None and text is not None:
+                raise HostError("bad_request", "Pass either an option or --text.")
             if option is not None:
                 matched = next((o for o in options if o["id"] == option), None)
                 if matched is None:

@@ -525,6 +525,47 @@ async def main():
         code="bad_request",
     )
 
+    esc_norisk = f"esc-norisk-{RUN}"
+    hosts.host_escalate(
+        H1, escalation_id=esc_norisk, agent="norisk-ag", kind="question",
+        text="Proceed?", v=1,
+        options=[{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
+    )
+    with hosts._con() as con:
+        norisk_opts = json.loads(con.execute(
+            "SELECT options FROM host_escalations WHERE host=? AND escalation_id=?",
+            (H1, esc_norisk)).fetchone()["options"])
+    check("omitted risk on a question option is stored as standing-permission",
+          {o["id"]: o["risk"] for o in norisk_opts} == {
+              "yes": "standing-permission", "no": "standing-permission"},
+          norisk_opts)
+    expect_host_error(
+        "omitted-risk question option refused without confirmation",
+        lambda: answer(esc_norisk, option="yes"),
+        code="bad_request",
+    )
+    ans_norisk = answer(esc_norisk, option="yes", confirm_standing_permission=True)
+    check("omitted-risk question option succeeds with confirmation",
+          ans_norisk["action"] == "agent.answer"
+          and ans_norisk["command"]["args"] == {"escalation_id": esc_norisk, "option": "yes"},
+          ans_norisk)
+    hosts.cancel_command(ans_norisk["command"]["id"], actor=core.HUMAN)
+
+    esc_both = f"esc-both-{RUN}"
+    hosts.host_escalate(H1, **sample_question(esc_both, agent="both-ag"))
+    e_both = expect_host_error(
+        "question answer with both option and text is refused",
+        lambda: answer(esc_both, option="yes", text="and also this"),
+        code="bad_request",
+    )
+    check("question both-fields message says to pass either",
+          e_both is not None and "Pass either an option or --text" in str(e_both), e_both)
+    with hosts._con() as con:
+        both_cmd = con.execute(
+            "SELECT id FROM host_commands WHERE host=? AND escalation_id=?",
+            (H1, esc_both)).fetchone()
+    check("refusing both option and text queues nothing", both_cmd is None, both_cmd)
+
     # H1 is still at default tier_ceiling=1; tier 4 agent.answer must still queue!
     ans1 = answer(esc_q1, option="always", confirm_standing_permission=True)
     cmd1 = ans1["command"]
@@ -700,6 +741,25 @@ async def main():
         lambda: answer(esc_blk2, option="interrupt"),
         code="unsupported_action",
     )
+    esc_omit_blk = f"esc-omitblk-{RUN}"
+    hosts.host_escalate(
+        H2, escalation_id=esc_omit_blk, agent="omit-ag", kind="blocked",
+        text="waiting", v=1,
+        options=[{"id": "wake", "label": "Wake agent"}, {"id": "ignore", "label": "Ignore"}],
+    )
+    with hosts._con() as con:
+        omit_opts = json.loads(con.execute(
+            "SELECT options FROM host_escalations WHERE host=? AND escalation_id=?",
+            (H2, esc_omit_blk)).fetchone()["options"])
+    check("omitted risk on a generic blocked option stays normal",
+          all(o["risk"] == "normal" for o in omit_opts), omit_opts)
+    ans_omit = answer(esc_omit_blk, option="wake")
+    check("generic blocked wake with omitted risk queues without standing-permission confirmation",
+          ans_omit["action"] == "agent.wake" and ans_omit["command"]["tier"] == 2
+          and ans_omit["command"]["args"] == {"agent": "omit-ag"},
+          ans_omit)
+    hosts.cancel_command(ans_omit["command"]["id"], actor=core.HUMAN)
+
     ans_prompt = answer(esc_blk2, option="prompt", text="Continue with step 2.")
     check("generic blocked card 'prompt' queues real agent.prompt (tier 2) with escalation_id",
           ans_prompt["action"] == "agent.prompt"
@@ -867,6 +927,11 @@ async def main():
     check("CLI relay answer refuses standing-permission without flag",
           r_fail.returncode != 0 and "--confirm-standing-permission" in r_fail.stderr,
           (r_fail.returncode, r_fail.stderr))
+
+    r_both = cli("answer", esc_cli, "yes", "--text", "and also this")
+    check("CLI relay answer refuses a question option together with --text",
+          r_both.returncode != 0 and "Pass either an option or --text" in r_both.stderr,
+          (r_both.returncode, r_both.stderr, r_both.stdout))
 
     r_ok = cli("answer", esc_cli, "--option", "always", "--confirm-standing-permission")
     check("CLI relay answer succeeds with --option and --confirm-standing-permission",
