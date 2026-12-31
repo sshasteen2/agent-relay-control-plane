@@ -7,8 +7,8 @@ request's `v`: a v0 caller gets v0 fields and flat string errors, a v1 caller
 gets v1 fields and structured errors. Everything is kept in this module,
 separate from the relay core, so it can change without touching the core. The
 hub records what host agents report, alerts the human, and queues commands
-for hosts to fetch. Issuing requires the commands.issue capability. Today
-the relay CLI is the only caller that has it.
+for hosts to fetch. Issuing requires the commands.issue capability, seeded
+on the owner class. Today only the local relay CLI holds an owner credential.
 
 A host agent connects with its own host invite (relay invite <host-name> --host),
 calls host_register once, then host_heartbeat every HEARTBEAT_EVERY seconds with the
@@ -39,8 +39,8 @@ ALERT_SENDER = "relay"
 
 # Agent states a host agent may report (spec section 4).
 AGENT_STATES = ("working", "standby", "blocked", "idle", "done", "dropped", "unknown")
-# Authority tiers (spec section 5). The tier-4 name is the display label for
-# agent.answer, which is never run on its own. Issuing any tier requires
+# Authority tiers (spec section 5). Tier 4 is labeled human-only because
+# agent.answer is never executed autonomously. Issuing any tier requires
 # commands.issue.
 TIERS = {1: "view", 2: "interact", 3: "lifecycle", 4: "human-only"}
 # Audit rows written before v1 used names; they're mapped when read, never
@@ -137,8 +137,8 @@ CREATE TABLE IF NOT EXISTS schema_versions (
 # The hub's default tier ceiling for hosts whose own ceiling is unset (NULL).
 # Kept out of the stored rows on purpose, so changing it later needs no data
 # migration. An identity with commands.issue raises it per host with
-# `relay host-ceiling` (not an option on `relay invite --host`). It is never
-# derived from the actions a host advertises (#13, #21).
+# `relay host-ceiling`. It is never derived from the actions a host
+# advertises (#13, #21).
 DEFAULT_TIER_CEILING = 1
 
 # Hub schema migrations, applied in order. Rules, so an older hub can still run
@@ -1598,7 +1598,7 @@ def check_overdue_commands(now_ts: str | None = None) -> list[str]:
 # ---------------------------------------------------------------- escalations
 # Host escalations and answers (spec sections 3, 6, 8, 9).
 # host_escalate is exposed over REST and MCP. Listing and answering stay on
-# the relay CLI and require commands.issue.
+# the relay CLI. Answering requires commands.issue; listing does not.
 
 def _has_open_escalation(con, host: str, agent: str, current_hash: str | None) -> bool:
     """True when an open escalation bound to this host's current invite exists.

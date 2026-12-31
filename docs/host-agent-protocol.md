@@ -372,7 +372,7 @@ When an actuator reports `blocked`, the host agent escalates via
   old. Only the host decides staleness — the actuator re-checks state at
   delivery and reports `outcome: "failed"` with
   `detail: "stale_escalation"` once the agent is no longer blocked. The
-  host agent never declines on a timer, and it never closes a question itself.
+  host agent never declines on a timer — only a human closes a question.
 
 ### Generic blocked cards
 

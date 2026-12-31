@@ -98,10 +98,17 @@ identities. Details: [docs/matrix.md](matrix.md).
 
 ## 2026-12-18: Commands — delivery, ceiling, authorization ([#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21))
 
-Agreed with @devinslick on [#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21),
-and written into [docs/host-agent-protocol.md](host-agent-protocol.md). The hub
-side is in. The Go host agent still sends no commands and accepts none, so a
-queued command waits until a host agent calls `host_fetch`, or until it expires.
+Delivery and the separate ceiling command were agreed with @devinslick on
+[#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21).
+`commands.issue`, and which closures alert, came from the
+[#24 review](https://github.com/sshasteen2/agent-relay-control-plane/pull/24#issuecomment-8231716093).
+The contract is [docs/host-agent-protocol.md](host-agent-protocol.md). The hub
+side is in.
+
+The Go host agent advertises only `status.get` (`host-agent/protocol.go`). It
+does not call `host_fetch` or `host_escalate`, so it does not send escalations.
+The hub refuses any other action for that host at queue time with
+`unsupported_action`.
 
 **Delivery is at most once.** `host_fetch` marks a command `delivered` in the
 same transaction that hands it out, and the hub never redelivers it. Commands
@@ -116,12 +123,14 @@ resets it to 1. The hub checks it when a command is queued and again when it is
 fetched. Tier 4 (`agent.answer`) is not limited by it, and still needs
 `agent.answer` advertised. Lowering the ceiling closes queued commands above
 the new ceiling, except tier 4, as `rejected` (`ceiling_lowered`), and the CLI
-prints each one. The spec's rule for that closure, and for cancel, revoke,
-forget and re-invite, is print and no alert. Unattended expiry and overdue
-results are what get an alert.
+prints each one. Ceiling changes, cancel, revoke, forget and re-invite print
+what they closed and send no alert
+([#24 review](https://github.com/sshasteen2/agent-relay-control-plane/pull/24#issuecomment-8231716093)).
+Expiry, a missing `host_result`, and the commands a fetch closes each get one
+summary alert, because nobody is at the CLI for those.
 
-**Issuing requires `commands.issue`, not a hard-coded human check.** The
-capability is seeded on the owner class, beside `matrix.manage`. The caller
-passes the actor; there is no default. Today only the local relay CLI holds an
-owner-class credential, and there is no REST or MCP tool for issuing or
-answering. Agents don't issue at any tier.
+**Issuing requires `commands.issue`.** The capability is seeded on the owner
+class, beside `matrix.manage`, and the caller passes the actor with no default
+([#24 review](https://github.com/sshasteen2/agent-relay-control-plane/pull/24#issuecomment-8231716093)).
+Today only the local relay CLI holds an owner-class credential, and there is
+no REST or MCP tool for issuing or answering. Agents don't issue at any tier.

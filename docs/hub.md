@@ -14,8 +14,8 @@ See [v0 is still accepted](#v0-is-still-accepted) below.
 The hub records what host agents report, alerts the human, queues commands
 for host agents to fetch (`host_fetch`, `host_result`), and surfaces
 blocked-agent escalations through `host_escalate`. Issuing, changing a tier
-ceiling, cancelling and answering require `commands.issue`. Today the relay
-CLI is the only caller that has it.
+ceiling, cancelling and answering require `commands.issue`, which is seeded
+on the owner class. Today only the local relay CLI holds an owner credential.
 
 ## Joining as a host
 
@@ -230,9 +230,10 @@ tool for issuing or answering:
   truncated),
   and the 100 queued-command limit per host (`rate_limited`), and enqueue the
   command bound to the host invite's `token_hash`. Warns when the host has
-  never called `host_fetch`. The Go host agent does not call it yet, so a
-  command queued for it waits until a fetch-capable agent connects or the
-  command expires.
+  never called `host_fetch`. The Go host agent advertises only `status.get`
+  and does not call `host_fetch` or `host_escalate`, so any other action is
+  refused at queue time with `unsupported_action`. It does not send
+  escalations.
 - `relay commands [cmd_id] [--host H] [--open] [-n N]`: list commands or inspect
   one by id.
 - `relay cancel <cmd_id>`: cancel a queued command (closed as `rejected` with
