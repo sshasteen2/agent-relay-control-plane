@@ -126,8 +126,8 @@ A `name` that doesn't match the invite identity is refused with
 will deliver to this host; tier 4 (`agent.answer`) is gated by the
 issuer — only an identity with `commands.issue` issues it — not by the
 ceiling, though it
-still requires the host to advertise `agent.answer`. The ceiling is the
-human's authorization choice, set via `relay host-ceiling` (audited) and
+still requires the host to advertise `agent.answer`. The ceiling is set
+via `relay host-ceiling` by an identity with `commands.issue` (audited),
 never derived from the `actions` the host advertises: actions say what a
 host *can* do, the ceiling what the hub *will* deliver, and the hub
 checks both at queue time and again at fetch. Lowering the ceiling
@@ -362,17 +362,17 @@ When an actuator reports `blocked`, the host agent escalates via
   unblocks the agent, the host still re-checks state at delivery and
   reports `outcome: "failed"` with `detail: "stale_escalation"`.
 - The `answer` command (`agent.answer` with `escalation_id` plus either
-  `option` or free text, not both) is tier 4: issued by a human client,
-  delivered through the state-gated actuator, audited with the responder's
-  identity. The hub refuses a payload that carries both. One answer may
-  be in flight per escalation; another is allowed only after the first
-  fails or expires.
+  `option` or free text, not both) is tier 4: issued by an identity with
+  `commands.issue`, delivered through the state-gated actuator, audited
+  with the responder's identity. The hub refuses a payload that carries
+  both. One answer may be in flight per escalation; another is allowed
+  only after the first fails or expires.
 - Escalations leave the hub's alert surface after a TTL, but answers
   outlive that TTL: the hub never refuses an answer because the card is
   old. Only the host decides staleness — the actuator re-checks state at
   delivery and reports `outcome: "failed"` with
   `detail: "stale_escalation"` once the agent is no longer blocked. The
-  host agent never declines on a timer — only a human closes a question.
+  host agent never declines on a timer, and it never closes a question itself.
 
 ### Generic blocked cards
 

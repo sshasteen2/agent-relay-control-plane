@@ -1,12 +1,14 @@
-"""Control plane, hub side: hosts, heartbeats, status, drop-off alerts, audit log.
+"""Control plane, hub side: hosts, heartbeats, status, drop-off alerts,
+commands, escalations, and the audit log.
 
 Speaks protocol v1 (docs/host-agent-protocol.md) and still accepts v0, so host
 agents can upgrade one at a time (spec section 8). Each reply mirrors the
 request's `v`: a v0 caller gets v0 fields and flat string errors, a v1 caller
 gets v1 fields and structured errors. Everything is kept in this module,
 separate from the relay core, so it can change without touching the core. The
-hub records what host agents report, alerts the human, and queues
-human-issued commands for hosts to fetch.
+hub records what host agents report, alerts the human, and queues commands
+for hosts to fetch. Issuing requires the commands.issue capability. Today
+the relay CLI is the only caller that has it.
 
 A host agent connects with its own host invite (relay invite <host-name> --host),
 calls host_register once, then host_heartbeat every HEARTBEAT_EVERY seconds with the
@@ -37,7 +39,9 @@ ALERT_SENDER = "relay"
 
 # Agent states a host agent may report (spec section 4).
 AGENT_STATES = ("working", "standby", "blocked", "idle", "done", "dropped", "unknown")
-# Authority tiers (spec section 5). Only tier 1 is used until commands exist.
+# Authority tiers (spec section 5). The tier-4 name is the display label for
+# agent.answer, which is never run on its own. Issuing any tier requires
+# commands.issue.
 TIERS = {1: "view", 2: "interact", 3: "lifecycle", 4: "human-only"}
 # Audit rows written before v1 used names; they're mapped when read, never
 # rewritten, because the audit log is append-only.
@@ -132,8 +136,9 @@ CREATE TABLE IF NOT EXISTS schema_versions (
 
 # The hub's default tier ceiling for hosts whose own ceiling is unset (NULL).
 # Kept out of the stored rows on purpose, so changing it later needs no data
-# migration. The human raises it per host (relay invite --host) once commands
-# exist; it is never derived from the actions a host advertises (#13).
+# migration. An identity with commands.issue raises it per host with
+# `relay host-ceiling` (not an option on `relay invite --host`). It is never
+# derived from the actions a host advertises (#13, #21).
 DEFAULT_TIER_CEILING = 1
 
 # Hub schema migrations, applied in order. Rules, so an older hub can still run
@@ -342,7 +347,7 @@ _ACTOR_CLASS_UNSET = object()
 def audit(con, actor: str, action: str, tier: int = 1, target: str = "",
           result: str = "ok", detail: str = "", *,
           actor_class=_ACTOR_CLASS_UNSET) -> None:
-    """Record one action. Every control verb will go through here.
+    """Record one action. Commands, escalations and ceiling changes go through here.
 
     actor_class, when passed, is stored as given, including None for a caller
     who could not be identified. Left unset, the hub classifies the actor.
@@ -754,8 +759,8 @@ def list_status() -> list[dict]:
 
 
 # ---------------------------------------------------------------- commands
-# Human-only command queue (spec sections 5, 7, 9). None of these functions
-# are exposed over REST or MCP: only the human CLI calls them.
+# Command queue (spec sections 5, 7, 9). Issuing requires commands.issue.
+# None of these functions are exposed over REST or MCP: the relay CLI calls them.
 
 def _new_command_id() -> str:
     return f"cmd_{secrets.token_hex(12)}"
@@ -1591,9 +1596,9 @@ def check_overdue_commands(now_ts: str | None = None) -> list[str]:
 
 
 # ---------------------------------------------------------------- escalations
-# Host escalations and human answers (spec sections 3, 6, 8, 9).
-# host_escalate is exposed over REST and MCP; listing and answering are
-# human-only through the relay CLI.
+# Host escalations and answers (spec sections 3, 6, 8, 9).
+# host_escalate is exposed over REST and MCP. Listing and answering stay on
+# the relay CLI and require commands.issue.
 
 def _has_open_escalation(con, host: str, agent: str, current_hash: str | None) -> bool:
     """True when an open escalation bound to this host's current invite exists.
@@ -1962,7 +1967,7 @@ def answer_escalation(
                 "old invite and is closed.")
 
         # Expire any already-overdue queued answer for this escalation so the
-        # human can immediately send a new answer without waiting for the watchdog.
+        # issuer can send a new answer without waiting for the watchdog.
         ts = now()
         expired_now = []
         for due in con.execute(

@@ -95,3 +95,33 @@ carry-overs and refusals, not every allowed message.
 **Out of scope for phase 1:** reading stays open (a `read` capability later),
 per-thread grants (the column is reserved), viewer-class humans, and A2A
 identities. Details: [docs/matrix.md](matrix.md).
+
+## 2026-12-18: Commands — delivery, ceiling, authorization ([#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21))
+
+Agreed with @devinslick on [#21](https://github.com/sshasteen2/agent-relay-control-plane/issues/21),
+and written into [docs/host-agent-protocol.md](host-agent-protocol.md). The hub
+side is in. The Go host agent still sends no commands and accepts none, so a
+queued command waits until a host agent calls `host_fetch`, or until it expires.
+
+**Delivery is at most once.** `host_fetch` marks a command `delivered` in the
+same transaction that hands it out, and the hub never redelivers it. Commands
+come out in issue order. If no `host_result` arrives within
+`RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600), the human gets one summary
+alert and the command stays `delivered`, so a late result is still accepted.
+
+**The ceiling is its own command, not part of the invite.** `relay host-ceiling
+<host> <1-3>` sets it (default 1, view). It is never derived from the `actions`
+a host advertises. Revoking the invite, replacing it, or forgetting the host
+resets it to 1. The hub checks it when a command is queued and again when it is
+fetched. Tier 4 (`agent.answer`) is not limited by it, and still needs
+`agent.answer` advertised. Lowering the ceiling closes queued commands above
+the new ceiling, except tier 4, as `rejected` (`ceiling_lowered`), and the CLI
+prints each one. The spec's rule for that closure, and for cancel, revoke,
+forget and re-invite, is print and no alert. Unattended expiry and overdue
+results are what get an alert.
+
+**Issuing requires `commands.issue`, not a hard-coded human check.** The
+capability is seeded on the owner class, beside `matrix.manage`. The caller
+passes the actor; there is no default. Today only the local relay CLI holds an
+owner-class credential, and there is no REST or MCP tool for issuing or
+answering. Agents don't issue at any tier.
