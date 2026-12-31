@@ -285,7 +285,7 @@ that actor explicitly — there is no default. Envelope:
 | `agent.interrupt` | `{agent}` |
 | `agent.start` | `{agent, harness, mode: resident\|oneshot, cwd?, args?}` |
 | `agent.stop` | `{agent}` |
-| `agent.answer` | `{escalation_id, option?, text?}` |
+| `agent.answer` | `{escalation_id, option \| text}` |
 
 Unknown actions get a structured rejection, never a guess. The host
 agent reports its supported actions at `register` so the hub can decline
@@ -336,7 +336,9 @@ When an actuator reports `blocked`, the host agent escalates via
 - `risk: "standing-permission"` flags any option that grants lasting
   authority ("always allow"). Clients must confirm those separately.
   Any unknown `risk` value is treated as `"standing-permission"`, so a
-  mistake fails safe.
+  mistake fails safe. An omitted `risk` on a `question` card is treated
+  the same way. A generic `blocked` card's options are a fixed set, and
+  an omitted `risk` there stays `"normal"`.
 - **Card limits.** Anything over a limit is refused with `bad_request`,
   never cut. Lengths are counted in Unicode characters (display limits:
   Python `len()`, Go `utf8.RuneCountInString`):
@@ -359,11 +361,12 @@ When an actuator reports `blocked`, the host agent escalates via
   carrying the reason. If an answer is already in flight when a heartbeat
   unblocks the agent, the host still re-checks state at delivery and
   reports `outcome: "failed"` with `detail: "stale_escalation"`.
-- The `answer` command (`agent.answer` with `escalation_id` + `option`
-  or free text) is tier 4: issued by a human client, delivered through
-  the state-gated actuator, audited with the responder's identity. One
-  answer may be in flight per escalation; another is allowed only after
-  the first fails or expires.
+- The `answer` command (`agent.answer` with `escalation_id` plus either
+  `option` or free text, not both) is tier 4: issued by a human client,
+  delivered through the state-gated actuator, audited with the responder's
+  identity. The hub refuses a payload that carries both. One answer may
+  be in flight per escalation; another is allowed only after the first
+  fails or expires.
 - Escalations leave the hub's alert surface after a TTL, but answers
   outlive that TTL: the hub never refuses an answer because the card is
   old. Only the host decides staleness — the actuator re-checks state at
@@ -398,11 +401,12 @@ generic card with `"kind": "blocked"` and options from `wake`,
   hub never redelivers them — including when a fetch reply is lost in
   transit after the hub commits the claim, which leaves the command
   `delivered` without a result. If no `host_result` arrives within
-  `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600), the hub alerts the
-  human once as the backstop; the command stays `delivered` so a late
-  `host_result` is still accepted. Command ids are unique (the host
-  agent may dedupe in memory within a run, without needing persistent
-  dedupe across restarts).
+  `RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600), the hub's overdue
+  sweep marks each such command once and sends one summary alert for the
+  commands that sweep newly marks, in the same transaction; the command
+  stays `delivered` so a late `host_result` is still accepted. Command ids
+  are unique (the host agent may dedupe in memory within a run, without
+  needing persistent dedupe across restarts).
 - `outcome` is a closed set: `applied`, `rejected` (with `reason`),
   `expired`, `unsupported`, `failed` (with `detail`), or — for
   `agent.prompt` — `submitted-unknown`: the actuator submitted but the
@@ -412,10 +416,11 @@ generic card with `"kind": "blocked"` and options from `wake`,
 - **Hub-recorded outcomes.** When a command cannot be delivered, the hub
   closes it directly and audits every closure. Alerts are for what the
   hub does with nobody present, one summary for each of those moments:
-  the watchdog's expiry sweep sends one summary, and each batch a fetch
-  checks sends one summary for the commands that batch closes (expired,
-  unsupported, over the ceiling, or an invite mismatch), in the same
-  transaction as those closures, rather than one alert per command.
+  the watchdog's expiry sweep sends one summary, its overdue-result sweep
+  sends one summary, and each batch a fetch checks sends one summary for
+  the commands that batch closes (expired, unsupported, over the ceiling,
+  or `invite_replaced`), in the same transaction as those closures, rather
+  than one alert per command.
   Lowering a ceiling, replacing or revoking an invite,
   forgetting a host, and cancelling print what they closed and send no
   alert; a delivered command closed that way says the action may have run:
@@ -442,6 +447,8 @@ generic card with `"kind": "blocked"` and options from `wake`,
   clocks skew and lie, §4).
 - **Idempotent acks.** `host_result` is idempotent: re-sending a result
   for the same command id changes nothing and echoes the stored outcome.
+  `reason` is kept to 200 characters and `detail` to 2,000 (Unicode
+  characters, Python `len()`); longer text is cut.
 
 ## 8. Versioning and errors
 

@@ -117,9 +117,10 @@ Reply: `{"v": 1, "ok": true, "id": "cmd_01HXYZ...", "outcome": "applied"}`
 blocked card with options from `wake`, `prompt`, `interrupt`, `ignore`) to the
 human's `alerts` thread. Dedupes on `(host, escalation_id)`; the hub records its
 own receive time and treats the host's `ts` as informational. Card limits are
-refused with `bad_request`, never cut, and any unknown option `risk` fails safe
-as `"standing-permission"`. While an escalation is open for a `(host, agent)`
-pair, the heartbeat's "newly blocked" alert is suppressed.
+refused with `bad_request`, never cut. Any unknown option `risk`, and an omitted
+`risk` on a `question` card, fails safe as `"standing-permission"`. An omitted
+`risk` on a generic `blocked` card stays `"normal"`. While an escalation is open
+for a `(host, agent)` pair, the heartbeat's "newly blocked" alert is suppressed.
 
 ```json
 {"v": 1, "escalation_id": "esc_01HXYZ...", "agent": "reviewer",
@@ -235,8 +236,10 @@ commands:
   answer an open escalation. Requires `commands.issue`, same as issuing, and
   the CLI passes the actor explicitly. Question cards queue tier-4
   `agent.answer` (not limited by `tier_ceiling`, still requires `agent.answer`
-  advertised; standing-permission options require `--confirm-standing-permission`).
-  Generic blocked cards map `wake`/`prompt`/`interrupt` to the real `agent.*`
+  advertised; standing-permission options, including a `question` option that
+  omits `risk`, require `--confirm-standing-permission`). A question answer is
+  either an option or `--text`, and the hub refuses both together. Generic
+  blocked cards map `wake`/`prompt`/`interrupt` to the real `agent.*`
   command under the normal ceiling, advertised-action checks, and the same
   argument caps as `relay command`, or close the card on `ignore`. Answers
   outlive the escalation's alert TTL; only one answer may be in flight per
@@ -250,10 +253,11 @@ Undelivered commands live for at most `RELAY_COMMAND_TTL_SECONDS` (default
 3600); `--expires` may shorten the deadline, never lengthen it. The 15-second
 watchdog expires overdue queued commands, audits each one, and sends one
 summary alert per sweep. A fetch that closes commands sends one summary
-alert for each batch it checks. The watchdog also alerts once if a
-delivered command has no `host_result` after
-`RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600); late
-results are still accepted. Revoking, replacing, or forgetting a host closes
+alert for each batch it checks. The watchdog's overdue sweep sends one
+summary when delivered commands have no `host_result` after
+`RELAY_COMMAND_RESULT_ALERT_SECONDS` (default 600). Each command is
+included once; late results are still accepted. Revoking, replacing, or
+forgetting a host closes
 its queued commands as `rejected`, closes delivered commands without a result
 as `failed` (the CLI prints that the action may have run), closes open
 escalations, and resets its `tier_ceiling` to 1. Those closures are audited
